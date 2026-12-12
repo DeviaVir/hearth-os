@@ -29,7 +29,7 @@ class MockAdbDevice:
         truncate_recv: bool = False,
         require_pubkey_enroll: bool = False,
         app_ready: bool = True,
-        expected_version: str = "0.5.1",
+        expected_version: str = "0.5.2",
         no_sha256sum: bool = False,
         fail_config_probe: bool = False,
         fail_config_copy: bool = False,
@@ -253,7 +253,7 @@ class MockAdbDevice:
                             "ok": True,
                             "ready": bool(self.app_ready and "org.hearthos.panel" not in self.disabled_pkgs),
                             "version": self.expected_version,
-                            "version_code": 501,
+                            "version_code": 502,
                             "control_ticks": 3 if self.app_ready else 1,
                             "last_tick_age_sec": 1,
                             "actuator_fault": not self.app_ready,
@@ -359,7 +359,7 @@ def test_adb_pull_rejects_premature_clse_honors_maxdata_and_enrolls_pubkey_opens
 def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str] = None) -> tuple[Path, str]:
     monkeypatch.setattr("installer.package_bundle.verify_apk_badging", lambda *a, **k: None)
     repo_root = Path(__file__).resolve().parent.parent
-    apk = tmp_path / "hearth-os-panel-v0.5.1.apk"
+    apk = tmp_path / "hearth-os-panel-v0.5.2.apk"
     apk.write_bytes(b"PK\x03\x04mock-apk-data")
     boot = tmp_path / "hearth-boot-patched.img"
     boot.write_bytes(b"PATCHEDBOOT" + b"\x00" * (EXPECTED_BOOT_SIZE - 11))
@@ -368,8 +368,8 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     tarball = tmp_path / "bundle.tar.gz"
     info = package_openclaw_bundle(
         repo_root=repo_root,
-        version="0.5.1",
-        version_code=501,
+        version="0.5.2",
+        version_code=502,
         apk_path=apk,
         boot_img_path=boot,
         out_tarball=tarball,
@@ -380,7 +380,7 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     unpack_dir = tmp_path / "unpacked"
     with tarfile.open(tarball, "r:gz") as tf:
         tf.extractall(unpack_dir, filter="data")
-    return unpack_dir / "hearth-os-v0.5.1-openclaw", info["ota_public_key_hex"]
+    return unpack_dir / "hearth-os-v0.5.2-openclaw", info["ota_public_key_hex"]
 
 
 def test_installer_config_merge_readiness_gate_and_immutable_backup(tmp_path: Path, capsys, monkeypatch):
@@ -460,7 +460,7 @@ def test_installer_refuses_to_disable_stargate_when_app_readiness_fails(tmp_path
     )
     dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=False)
     # Plant a stale boot_healthy marker to prove C3/Mythos H3 is truly fixed!
-    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.5.1:501\n"
+    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.5.2:502\n"
     try:
         with pytest.raises(RuntimeError, match="readiness gate FAILED"):
             install_main([

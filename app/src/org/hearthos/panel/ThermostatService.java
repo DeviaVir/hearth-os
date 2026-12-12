@@ -1202,7 +1202,37 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("cpu_temp_c", Double.isNaN(lastCpuC) ? JSONObject.NULL : lastCpuC);
                     j.put("night_sleep", sleeping);
                     j.put("hue_bridge_ip", cfg.hueBridgeIp);
+                    j.put("discovered_hue_ip", discoveredHueIp);
                     j.put("hue_paired", !cfg.hueAppKey.isEmpty());
+                    j.put("hue_primary_group_id", cfg.huePrimaryGroupId);
+                    JSONArray hgArr = new JSONArray();
+                    for (HueBridgeClient.GroupState g : lastHueGroups) {
+                        hgArr.put(new JSONObject()
+                                .put("id", g.groupId)
+                                .put("name", g.name)
+                                .put("is_zone", g.isZone)
+                                .put("on", g.on)
+                                .put("brightness", g.brightness));
+                    }
+                    j.put("hue_groups", hgArr);
+                    JSONArray hlArr = new JSONArray();
+                    for (HueBridgeClient.LightState l : lastHueLights) {
+                        hlArr.put(new JSONObject()
+                                .put("id", l.id)
+                                .put("name", l.name)
+                                .put("on", l.on)
+                                .put("brightness", l.brightness)
+                                .put("mirek", l.mirek));
+                    }
+                    j.put("hue_lights", hlArr);
+                    JSONArray hsArr = new JSONArray();
+                    for (HueBridgeClient.SceneState sc : lastHueScenes) {
+                        hsArr.put(new JSONObject()
+                                .put("id", sc.id)
+                                .put("name", sc.name)
+                                .put("active", sc.active));
+                    }
+                    j.put("hue_scenes", hsArr);
                     JSONArray bleArr = new JSONArray();
                     for (BleBthomeScanner.DiscoveredSensor s : bleScanner.getDiscoveredSensors()) {
                         bleArr.put(new JSONObject()
@@ -1213,6 +1243,16 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 .put("rssi", s.rssi));
                     }
                     j.put("ble_sensors", bleArr);
+                    JSONArray spkArr = new JSONArray();
+                    for (CastClient.SpeakerInfo sp : lastCastSpeakers) {
+                        spkArr.put(new JSONObject()
+                                .put("name", sp.name)
+                                .put("model", sp.model)
+                                .put("host", sp.host)
+                                .put("port", sp.port)
+                                .put("stable_id", sp.stableId));
+                    }
+                    j.put("cast_speakers", spkArr);
                     j.put("media", lastMediaSnap.toJson());
                 } catch (Exception ignored) {
                 }
@@ -1255,9 +1295,35 @@ public final class ThermostatService extends Service implements SensorEventListe
                                     hueChanged = true;
                                 }
                             }
+                            if (patch.has("hueAppKey")) {
+                                String newKey = patch.optString("hueAppKey", "").trim();
+                                if (newKey.length() <= 128 && !newKey.equals(cfg.hueAppKey)) {
+                                    cfg.hueAppKey = newKey;
+                                    hueChanged = true;
+                                }
+                            }
                             if (patch.has("huePrimaryGroupId")) {
                                 String gid = patch.optString("huePrimaryGroupId", "").trim();
                                 if (gid.length() <= 64) cfg.huePrimaryGroupId = gid;
+                            }
+                            if (patch.has("hysteresisC")) {
+                                double h = patch.optDouble("hysteresisC", cfg.hysteresisC);
+                                if (HearthConfig.isFiniteInRange(h, 0.1, 2.0)) cfg.hysteresisC = h;
+                            }
+                            if (patch.has("sleepTimeoutSec")) {
+                                int st = patch.optInt("sleepTimeoutSec", cfg.sleepTimeoutSec);
+                                if (st >= 10 && st <= 3600) cfg.sleepTimeoutSec = st;
+                            }
+                            if (patch.has("activeBrightness")) {
+                                int ab = patch.optInt("activeBrightness", cfg.activeBrightness);
+                                if (ab >= 10 && ab <= 255) {
+                                    cfg.activeBrightness = ab;
+                                    if (!sleeping) hal.setBacklight(ab);
+                                }
+                            }
+                            if (patch.has("nightBrightness")) {
+                                int nb = patch.optInt("nightBrightness", cfg.nightBrightness);
+                                if (nb >= 0 && nb <= 40) cfg.nightBrightness = nb;
                             }
                             if (patch.has("bleSensorMac")) {
                                 bindBleSensor(patch.optString("bleSensorMac", "").trim());
@@ -1297,6 +1363,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 if (patch.has("castSpeakerName")) {
                                     String nm = patch.optString("castSpeakerName", "").trim();
                                     cfg.castSpeakerName = nm.length() > 48 ? nm.substring(0, 48) : nm;
+                                }
+                                if (patch.has("castStableId")) {
+                                    String sid = patch.optString("castStableId", "").trim();
+                                    cfg.castStableId = sid.length() > 64 ? sid.substring(0, 64) : sid;
                                 }
                                 if (hostChanged) castChanged = true;
                             }
@@ -1420,6 +1490,52 @@ public final class ThermostatService extends Service implements SensorEventListe
                 if ("preset".equals(action)) {
                     String preset = cmd.optString("preset", "").trim();
                     return !preset.isEmpty() && preset.length() <= 60 && castPreset(preset);
+                }
+                return false;
+            }
+
+            @Override
+            public boolean onHueCommand(final JSONObject cmd) {
+                final HueBridgeClient hc = hueClient;
+                if (hc == null) return false;
+                String action = cmd.optString("action", "");
+                if ("group".equals(action)) {
+                    String id = cmd.optString("id", "").trim();
+                    if (id.isEmpty()) {
+                        HueBridgeClient.GroupState primary = resolvePrimaryHueGroup(hc.getGroupsSnapshot());
+                        if (primary == null) return false;
+                        id = primary.groupId;
+                    }
+                    final String gid = id;
+                    final Boolean on = cmd.has("on") ? Boolean.valueOf(cmd.optBoolean("on")) : null;
+                    final Float bri = cmd.has("brightness") ? Float.valueOf((float) cmd.optDouble("brightness")) : null;
+                    final Integer mirek = cmd.has("mirek") ? Integer.valueOf(cmd.optInt("mirek")) : null;
+                    return safeNetExecute(new Runnable() {
+                        @Override public void run() { try { hc.setGroupedLight(gid, on, bri, mirek); } catch (Exception ignored) {} }
+                    });
+                }
+                if ("light".equals(action)) {
+                    final String id = cmd.optString("id", "").trim();
+                    if (id.isEmpty()) return false;
+                    final Boolean on = cmd.has("on") ? Boolean.valueOf(cmd.optBoolean("on")) : null;
+                    final Float bri = cmd.has("brightness") ? Float.valueOf((float) cmd.optDouble("brightness")) : null;
+                    final Integer mirek = cmd.has("mirek") ? Integer.valueOf(cmd.optInt("mirek")) : null;
+                    return safeNetExecute(new Runnable() {
+                        @Override public void run() { try { hc.setLight(id, on, bri, mirek); } catch (Exception ignored) {} }
+                    });
+                }
+                if ("scene".equals(action)) {
+                    final String id = cmd.optString("id", "").trim();
+                    if (id.isEmpty()) return false;
+                    return safeNetExecute(new Runnable() {
+                        @Override public void run() { try { hc.recallScene(id); } catch (Exception ignored) {} }
+                    });
+                }
+                if ("color_temp".equals(action)) {
+                    int mirek = cmd.optInt("mirek", -1);
+                    if (mirek < 153 || mirek > 500) return false;
+                    setHueColorTemp(mirek);
+                    return true;
                 }
                 return false;
             }

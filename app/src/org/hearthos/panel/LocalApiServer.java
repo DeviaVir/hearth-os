@@ -48,6 +48,7 @@ public final class LocalApiServer {
         boolean onApplyThermostatPatch(JSONObject patch);
         boolean onExternalTemp(double tempC);
         boolean onMediaCommand(JSONObject cmd);
+        boolean onHueCommand(JSONObject cmd);
     }
 
     private final int port;
@@ -294,6 +295,13 @@ public final class LocalApiServer {
                     JSONObject j = new JSONObject(body);
                     if (!handler.onMediaCommand(j)) {
                         writeHttp(s.getOutputStream(), 409, "application/json", "{\"error\":\"media_command_unavailable\"}");
+                        return;
+                    }
+                    resp = handler.getStateJson();
+                } else if ("/api/hue".equals(path)) {
+                    JSONObject j = new JSONObject(body);
+                    if (!handler.onHueCommand(j)) {
+                        writeHttp(s.getOutputStream(), 409, "application/json", "{\"error\":\"hue_command_unavailable\"}");
                         return;
                     }
                     resp = handler.getStateJson();

@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 501);
-        check("0.5.1".equals(vm.version) && vm.versionCode == 501, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 502);
+        check("0.5.2".equals(vm.version) && vm.versionCode == 502, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 502); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 503); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.1", "9.9.9"), pubKeyHex, 501); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.2", "9.9.9"), pubKeyHex, 502); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -382,6 +382,7 @@ public final class HearthJavaTests {
             public boolean onApplyThermostatPatch(JSONObject p) { return !p.has("mode") || "heat".equals(p.optString("mode")); }
             public boolean onExternalTemp(double t) { return true; }
             public boolean onMediaCommand(JSONObject cmd) { return "play_pause".equals(cmd.optString("action", "")); }
+            public boolean onHueCommand(JSONObject cmd) { return "group".equals(cmd.optString("action", "")); }
         });
         api.start();
         try {
@@ -415,6 +416,11 @@ public final class HearthJavaTests {
                     "Authenticated /api/media play_pause must return 200");
             check(httpPostCode(base + "/api/media", "{\"action\":\"evil\"}", "Bearer " + cfg.apiToken, "application/json", null) == 409,
                     "Unavailable /api/media action must return 409");
+            // Hue endpoint requires Bearer auth and dispatches valid commands
+            check(httpPostCode(base + "/api/hue", "{\"action\":\"group\",\"on\":true}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated /api/hue group must return 200");
+            check(httpPostCode(base + "/api/hue", "{\"action\":\"nope\"}", "Bearer " + cfg.apiToken, "application/json", null) == 409,
+                    "Unavailable /api/hue action must return 409");
         } finally {
             api.stop();
         }

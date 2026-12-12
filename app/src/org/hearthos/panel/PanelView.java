@@ -60,21 +60,21 @@ public final class PanelView extends View {
         void onUserInteraction();
     }
 
-    // Semantic palette (red strictly reserved for faults / destructive confirmation)
-    private static final int COL_BG = Color.parseColor("#0B0F14");
-    private static final int COL_CARD = Color.parseColor("#11161F");
-    private static final int COL_SURFACE = Color.parseColor("#19212C");
-    private static final int COL_SELECTED = Color.parseColor("#37291F");
+    // True neutral black/charcoal IPS palette (0 blue cast on Shelly X1 LCD; red strictly reserved for faults)
+    private static final int COL_BG = Color.parseColor("#000000");
+    private static final int COL_CARD = Color.parseColor("#0B0B0D");
+    private static final int COL_SURFACE = Color.parseColor("#151518");
+    private static final int COL_SELECTED = Color.parseColor("#2B1D10");
     private static final int COL_TEXT = Color.parseColor("#F5F4F0");
-    private static final int COL_MUTED = Color.parseColor("#A9B8C9");
-    private static final int COL_AMBER = Color.parseColor("#FFB663");
-    private static final int COL_AMBER_DIM = Color.parseColor("#6E4A24");
-    private static final int COL_HEALTHY = Color.parseColor("#85DBBD");
-    private static final int COL_FAULT = Color.parseColor("#FF827C");
-    private static final int COL_FAULT_BG = Color.parseColor("#381719");
+    private static final int COL_MUTED = Color.parseColor("#9E9EA8");
+    private static final int COL_AMBER = Color.parseColor("#FFAA4C");
+    private static final int COL_AMBER_DIM = Color.parseColor("#6E461C");
+    private static final int COL_HEALTHY = Color.parseColor("#5AD8A6");
+    private static final int COL_FAULT = Color.parseColor("#FF6B66");
+    private static final int COL_FAULT_BG = Color.parseColor("#331214");
     private static final int COL_NIGHT_AMBER = Color.parseColor("#A06A42");
     private static final int COL_NIGHT_HINT = Color.parseColor("#543A26");
-    private static final int COL_BORDER = Color.parseColor("#243040");
+    private static final int COL_BORDER = Color.parseColor("#27272D");
 
     private static final float DRAG_THRESHOLD_PX = 18f;
     private static final long HOLD_INITIAL_DELAY_MS = 450L;
@@ -159,9 +159,9 @@ public final class PanelView extends View {
 
     // Climate main (y=132..472) & presets (y=488..584)
     private final RectF mainCard = new RectF(24, 132, 696, 472);
-    private final RectF visualArcRect = new RectF(176, 148, 544, 516);
-    private final RectF btnMinus = new RectF(44, 354, 172, 462);        // 128x108
-    private final RectF btnPlus = new RectF(548, 354, 676, 462);        // 128x108
+    private final RectF tempBarRect = new RectF(56, 152, 664, 160);
+    private final RectF btnMinus = new RectF(44, 356, 172, 460);        // 128x104
+    private final RectF btnPlus = new RectF(548, 356, 676, 460);        // 128x104
     private final RectF[] presetRects = new RectF[4];                   // 4 x 156x96
     private final String[] presetNames = {"schedule", "boost", "eco", "away"};
     private final String[] presetLabels = {"Schedule", "Boost", "Eco", "Away"};
@@ -366,9 +366,12 @@ public final class PanelView extends View {
             } else {
                 boolean ps = "hdr_sleep".equals(downTarget);
                 drawCard(c, hdrQuick1, 22f, ps ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
-                drawMoonIcon(c, hdrQuick1.centerX(), hdrQuick1.centerY(), 18f, COL_MUTED);
+                drawMoonIcon(c, hdrQuick1.centerX(), hdrQuick1.top + 38f, 16f, ps ? COL_AMBER : COL_MUTED);
                 pText.setTextAlign(Paint.Align.CENTER);
                 pText.setFakeBoldText(false);
+                pText.setTextSize(19f);
+                pText.setColor(ps ? COL_AMBER : COL_MUTED);
+                c.drawText("Sleep", hdrQuick1.centerX(), hdrQuick1.bottom - 14f, pText);
                 pText.setTextSize(28f);
                 pText.setColor(COL_MUTED);
                 c.drawText(clockFmt.format(new Date()), hdrQuick2.centerX(), hdrQuick2.centerY() + 10f, pText);
@@ -451,25 +454,30 @@ public final class PanelView extends View {
         drawCard(c, mainCard, 28f, fault ? COL_FAULT_BG : COL_CARD,
                 fault ? COL_FAULT : (heating ? COL_AMBER_DIM : COL_BORDER), fault ? 2.5f : 1.5f);
 
-        // Subtle NON-INTERACTIVE glowing visual temperature progress arc (purely decorative — zero touch trap!)
-        pStroke.setStyle(Paint.Style.STROKE);
-        pStroke.setStrokeWidth(7f);
-        pStroke.setStrokeCap(Paint.Cap.ROUND);
-        pStroke.setColor(Color.parseColor("#1D2633"));
-        c.drawArc(visualArcRect, 195f, 150f, false, pStroke);
-        double ratio = Math.max(0.0, Math.min(1.0, (dec.activeTargetC - 10.0) / 18.0));
-        pStroke.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_HEALTHY));
-        c.drawArc(visualArcRect, 195f, (float) (150.0 * ratio), false, pStroke);
+        // Clean NON-INTERACTIVE horizontal setpoint progress bar cleanly ABOVE the 152 px temperature (zero overlap!)
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(Color.parseColor("#1F1F24"));
+        c.drawRoundRect(tempBarRect, 4f, 4f, pFill);
+        double targetRatio = Math.max(0.0, Math.min(1.0, (dec.activeTargetC - 10.0) / 18.0));
+        float targetX = tempBarRect.left + (float) (tempBarRect.width() * targetRatio);
+        pFill.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_HEALTHY));
+        c.drawRoundRect(new RectF(tempBarRect.left, tempBarRect.top, Math.max(tempBarRect.left + 8f, targetX), tempBarRect.bottom), 4f, 4f, pFill);
+        if (dec.currentTempC != null) {
+            double curRatio = Math.max(0.0, Math.min(1.0, (dec.currentTempC - 10.0) / 18.0));
+            float curX = tempBarRect.left + (float) (tempBarRect.width() * curRatio);
+            pFill.setColor(COL_TEXT);
+            c.drawRoundRect(new RectF(curX - 2.5f, tempBarRect.top - 4f, curX + 2.5f, tempBarRect.bottom + 4f), 2.5f, 2.5f, pFill);
+        }
 
-        // 152 px primary current temperature (readable across a 2-3 m bedroom!)
+        // 152 px primary current temperature (24+ px clear below progress bar; readable across 2-3 m!)
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setFakeBoldText(false);
         pText.setTextSize(152f);
         pText.setColor(COL_TEXT);
         String curStr = dec.currentTempC != null ? String.format(Locale.US, "%.1f°", dec.currentTempC) : "--.-°";
-        c.drawText(curStr, 360f, 290f, pText);
+        c.drawText(curStr, 360f, 296f, pText);
 
-        // 36 px human-readable status + humidity (or bold fault banner)
+        // 34 px human-readable status + humidity (or bold fault banner)
         pText.setFakeBoldText(fault || heating);
         pText.setTextSize(fault ? 30f : 34f);
         pText.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_MUTED));
@@ -481,7 +489,7 @@ public final class PanelView extends View {
             String manualTag = "manual".equals(snap.preset) ? " · Manual" : "";
             statusLine = humanFaultOrState() + rh + manualTag;
         }
-        c.drawText(fitText(statusLine, 636f, pText), 360f, 340f, pText);
+        c.drawText(fitText(statusLine, 636f, pText), 360f, 342f, pText);
 
         // Setpoint control row: 128x108 px [-]   68 px Target   128x108 px [+]
         boolean minusDown = "climate_minus".equals(downTarget);
@@ -1330,10 +1338,14 @@ public final class PanelView extends View {
     }
 
     private void drawMoonIcon(Canvas c, float cx, float cy, float r, int col) {
-        pStroke.setStyle(Paint.Style.STROKE);
-        pStroke.setStrokeWidth(3.2f);
-        pStroke.setColor(col);
-        c.drawArc(new RectF(cx - r * 0.7f, cy - r * 0.7f, cx + r * 0.7f, cy + r * 0.7f), 35f, 250f, false, pStroke);
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        Path outer = new Path();
+        outer.addCircle(cx, cy, r * 0.85f, Path.Direction.CW);
+        Path cutout = new Path();
+        cutout.addCircle(cx + r * 0.42f, cy - r * 0.25f, r * 0.72f, Path.Direction.CW);
+        outer.op(cutout, Path.Op.DIFFERENCE);
+        c.drawPath(outer, pFill);
     }
 
     private void drawPlayIcon(Canvas c, float cx, float cy, float r, int col) {
