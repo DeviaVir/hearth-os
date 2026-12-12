@@ -142,6 +142,34 @@
           <div id="hue-scenes" class="scene-row"></div>
         </div>
 
+        <div id="view-music" class="view">
+          <div style="font-size:15px;color:var(--muted);">Google Cast v2 · Local LAN Speakers (Zero Cloud)</div>
+          <div class="tile on" style="gap:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <div class="tile-title">Bedroom Nest Audio</div>
+              <div class="pill heating">PLAYING · YT MUSIC</div>
+            </div>
+            <div style="font-size:28px;font-weight:600;margin-top:4px;" id="cast-title">Midnight City</div>
+            <div style="font-size:16px;color:var(--muted);" id="cast-artist">M83 · Hurry Up, We're Dreaming</div>
+            <div style="display:flex;justify-content:center;gap:18px;margin-top:8px;">
+              <button class="round-btn" style="width:64px;height:64px;display:flex;align-items:center;justify-content:center;" onclick="castSkip(-1)" aria-label="Previous"><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="5" width="3" height="14" rx="1"/><polygon points="20,5 9,12 20,19"/></svg></button>
+              <button class="round-btn" style="width:74px;height:74px;background:var(--amber);color:#0b0e14;border:none;display:flex;align-items:center;justify-content:center;" id="cast-pp" onclick="castToggle()" aria-label="Pause"><svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
+              <button class="round-btn" style="width:64px;height:64px;display:flex;align-items:center;justify-content:center;" onclick="castSkip(1)" aria-label="Next"><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><polygon points="4,5 15,12 4,19"/><rect x="17" y="5" width="3" height="14" rx="1"/></svg></button>
+            </div>
+            <div style="display:flex;align-items:center;gap:12px;margin-top:6px;">
+              <span style="font-size:14px;color:var(--muted);">VOL</span>
+              <input type="range" min="0" max="100" value="65" oninput="document.getElementById('cast-vol').textContent=this.value+'%'" />
+              <span id="cast-vol" style="font-size:14px;color:var(--amber);min-width:40px;">65%</span>
+            </div>
+          </div>
+          <div class="scene-row">
+            <button class="scene-btn active">Bedroom Nest</button>
+            <button class="scene-btn">Living Room</button>
+            <button class="scene-btn">Whole Home</button>
+            <button class="scene-btn">Chill Mix</button>
+          </div>
+        </div>
+
         <div id="view-sys" class="view">
           <div class="tile-grid">
             <div class="tile" onclick="sleepScreen()">
@@ -154,7 +182,7 @@
             </div>
             <div class="tile">
               <div class="tile-title">Signed OTA</div>
-              <div id="ota-sub" class="tile-sub">v0.1.0 · Ed25519 verified</div>
+              <div id="ota-sub" class="tile-sub">v0.4.0 · Ed25519 verified</div>
             </div>
             <div class="tile">
               <div class="tile-title">Home Assistant</div>
@@ -164,8 +192,9 @@
         </div>
 
         <div class="tabs">
-          <button id="tab-thermo" class="tab active" onclick="switchTab('thermo')">Thermostat</button>
-          <button id="tab-hue" class="tab" onclick="switchTab('hue')">Philips Hue</button>
+          <button id="tab-thermo" class="tab active" onclick="switchTab('thermo')">Climate</button>
+          <button id="tab-hue" class="tab" onclick="switchTab('hue')">Lights</button>
+          <button id="tab-music" class="tab" onclick="switchTab('music')">Music</button>
           <button id="tab-sys" class="tab" onclick="switchTab('sys')">System</button>
         </div>
       </div>
@@ -197,8 +226,27 @@
 const HUE_KEY = "hearth-sim-demo-key";
 let latest = null;
 
+const CAST_TRACKS = [
+  ['Midnight City', "M83 · Hurry Up, We're Dreaming"],
+  ['Nights', 'Frank Ocean · Blonde'],
+  ['Breathe Deeper', 'Tame Impala · The Slow Rush'],
+];
+let castIdx = 0;
+let castPlaying = true;
+function castToggle() {
+  castPlaying = !castPlaying;
+  document.getElementById('cast-pp').innerHTML = castPlaying
+    ? '<svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
+    : '<svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
+}
+function castSkip(d) {
+  castIdx = (castIdx + d + CAST_TRACKS.length) % CAST_TRACKS.length;
+  document.getElementById('cast-title').textContent = CAST_TRACKS[castIdx][0];
+  document.getElementById('cast-artist').textContent = CAST_TRACKS[castIdx][1];
+}
+
 function switchTab(name) {
-  for (const t of ['thermo', 'hue', 'sys']) {
+  for (const t of ['thermo', 'hue', 'music', 'sys']) {
     document.getElementById('view-' + t).classList.toggle('active', t === name);
     document.getElementById('tab-' + t).classList.toggle('active', t === name);
   }
@@ -288,7 +336,11 @@ function render(st) {
 }
 
 async function boot() {
+  const params = new URLSearchParams(location.search);
+  const reqTab = params.get('tab');
+  if (reqTab && ['thermo', 'hue', 'music', 'sys'].includes(reqTab)) switchTab(reqTab);
   render(await (await fetch('/api/state')).json());
+  if (params.get('night') === '1') document.getElementById('screen').classList.add('night-sleep');
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
   ws.onmessage = (ev) => render(JSON.parse(ev.data));

@@ -1,5 +1,9 @@
 # HearthOS — Open-Source Custom OS & UI for Shelly Wall Display Gen 1 (X1)
 
+<p align="center">
+  <img src="docs/images/hearthos-device-hero.jpg" alt="HearthOS running on Shelly Wall Display Gen 1 (X1) mounted on a bedroom wall — Climate rotary thermostat UI" width="100%" />
+</p>
+
 > **HARDWARE COMPATIBILITY — SHELLY WALL DISPLAY GEN 1 (`X1`) ONLY**
 >
 > HearthOS currently supports **ONLY** the **Shelly Wall Display Gen 1 (`SAWD-0A1XX10EU1`, board `Stargate (X1)` / `k400_mt6580_32_n`, MediaTek MT6580, 4" 720×720, Android 7.0)**.
@@ -9,6 +13,24 @@
 HearthOS turns the **Shelly Wall Display Gen 1 (X1)** into a fast, 100% local-first wall thermostat and room controller with zero cloud dependencies, fixing the MT6580 kernel watchdog reboot bug and replacing the sluggish 27 MB stock app with a purpose-built **~193 KB** native 720×720 dark-first touch UI.
 
 > **Legal, Trademark & Open-Source Note:** HearthOS is an independent, unofficial open-source project and is **not** affiliated with, sponsored by, or endorsed by Shelly Group AD, MediaTek, Signify (Philips Hue), or Google. Product names and trademarks are used solely to identify compatible hardware. This repository and its GitHub Releases distribute **zero** proprietary Shelly/MediaTek binaries; kernel fixes are shipped strictly as verified patch definitions (`kernel/patches.py`) that operate locally on a user's own `mmcblk0p7` backup. Signed HearthOS APKs, userspace OpenClaw bundles, and Ed25519 OTA manifests are published via **GitHub Releases** on [`DeviaVir/hearth-os`](https://github.com/DeviaVir/hearth-os).
+
+---
+
+## Visual Preview
+
+### On-Device UI Modes *(Concept Renders — Lights, YouTube Music Cast & Night Sleep)*
+
+<p align="center">
+  <img src="docs/images/hearthos-device-modes.jpg" alt="HearthOS modes on Shelly Wall Display X1: Philips Hue v2 local lights, YouTube Music via Google Cast v2, and pitch-black bedroom Night Sleep mode" width="100%" />
+</p>
+
+### Interactive Phase 0 Hardware Simulator *(Live Browser Screenshots)*
+
+Run `.venv/bin/uvicorn sim.server:create_app --factory --port 8720` to test the exact 720×720 panel alongside virtual `sht3x` thermal drift, `so6212d` lux, BTHome v2 BLE, Mock Hue Bridge v2 CLIP+SSE, and Google Cast controls:
+
+| Climate & Virtual Hardware Controls | Philips Hue v2 Local Bridge & Scenes | Google Cast v2 (YouTube Music) |
+|---|---|---|
+| ![Phase 0 Simulator — Climate](docs/images/sim-climate.png) | ![Phase 0 Simulator — Philips Hue](docs/images/sim-hue.png) | ![Phase 0 Simulator — Google Cast Music](docs/images/sim-music.png) |
 
 ---
 
