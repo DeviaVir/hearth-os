@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.os.SystemClock;
 import android.view.MotionEvent;
@@ -15,16 +16,19 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Thread-safe 720x720 dark-first hardware-accelerated Canvas UI for Shelly Wall Display Gen 1 (X1).
+ * HearthOS v0.5.0 — Astra-ergonomics + Hybrid Visual-Craft 720x720 Canvas UI for Shelly Wall Display X1.
  *
- * Pass-2 UI thread-safety & usability hardening:
- *   - ALL state updates arrive as immutable ThermostatService.UiSnapshot objects applied strictly on
- *     the Android UI thread via post(Runnable) — zero cross-thread list/field races!
- *   - Dial drag preview stays strictly inside PanelView; commits ONCE on ACTION_UP and discards cleanly on ACTION_CANCEL.
- *   - Hue light drag holds the selected lightId (never mutates LightState or acts on wrong index if list refreshes).
- *   - Missing sensors display "--.-°" and "NO SENSOR" (never fabricated measurements).
- *   - System tab supports 1-tap full 32-char Bearer token reveal (auto-hides after 60s) + token rotation.
- *   - Lights & Music tabs support paging when >4 lights or >3 speakers exist.
+ * Physical geometry (72 mm x 72 mm active display => 10 px ~ 1 mm):
+ *   - Minimum primary touch target height: 96 px (9.6 mm), 16 px gaps, 24 px margins.
+ *   - Strict ACTION_DOWN -> ACTION_UP target matching (sliding finger off/onto controls never misfires).
+ *   - Climate: 152 px temperature, 68 px target, 128x108 px +/- with press-and-hold repeat,
+ *     subtle non-interactive amber visual arc (zero dial touch-steal), explicit Manual state,
+ *     persistent 228x96 px Room Lights toggle, and 1-tap 96x96 px Music Play/Pause & Next shortcuts.
+ *   - Lights: 2x2 grid of 328x156 px cards physically split into 100x156 px Power + 16 px dead gap +
+ *     212x156 px horizontal drag-only dimmer (>=18 px drag threshold prevents 2 AM accidental light-on!).
+ *   - Music: 46 px title, vector transport icons (132/224/132 px), high-contrast volume readout outside fill.
+ *   - Night Sleep: Pure #000000, 144 px #A06A42 clock, 48 px temp/state (or #FF827C fault alert),
+ *     12-position burn-in pixel shift, first touch wakes into Climate only.
  */
 public final class PanelView extends View {
     public interface UiActions {
@@ -56,18 +60,40 @@ public final class PanelView extends View {
         void onUserInteraction();
     }
 
-    private final UiActions actions;
+    // Semantic palette (red strictly reserved for faults / destructive confirmation)
+    private static final int COL_BG = Color.parseColor("#0B0F14");
+    private static final int COL_CARD = Color.parseColor("#11161F");
+    private static final int COL_SURFACE = Color.parseColor("#19212C");
+    private static final int COL_SELECTED = Color.parseColor("#37291F");
+    private static final int COL_TEXT = Color.parseColor("#F5F4F0");
+    private static final int COL_MUTED = Color.parseColor("#A9B8C9");
+    private static final int COL_AMBER = Color.parseColor("#FFB663");
+    private static final int COL_AMBER_DIM = Color.parseColor("#6E4A24");
+    private static final int COL_HEALTHY = Color.parseColor("#85DBBD");
+    private static final int COL_FAULT = Color.parseColor("#FF827C");
+    private static final int COL_FAULT_BG = Color.parseColor("#381719");
+    private static final int COL_NIGHT_AMBER = Color.parseColor("#A06A42");
+    private static final int COL_NIGHT_HINT = Color.parseColor("#543A26");
+    private static final int COL_BORDER = Color.parseColor("#243040");
+
+    private static final float DRAG_THRESHOLD_PX = 18f;
+    private static final long HOLD_INITIAL_DELAY_MS = 450L;
+    private static final long HOLD_REPEAT_MS = 320L;
+    private static final long CONFIRM_WINDOW_MS = 4500L;
+
     private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path tmpPath = new Path();
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm", Locale.US);
+    private final UiActions actions;
 
-    // Owned STRICTLY by the Android UI thread!
+    // Owned strictly by Android UI thread
     private long lastSnapshotSeq = -1L;
     private ThermostatService.UiSnapshot snap = new ThermostatService.UiSnapshot(
             0L, "Bedroom", "heat", "schedule",
             new ThermostatEngine.Decision(false, 21.0, null, "none", "initializing", false, false, false, false, false),
-            Double.NaN, Double.NaN, Double.NaN, 100.0f, Double.NaN,
+            Double.NaN, Double.NaN, Double.NaN, Float.NaN, Double.NaN,
             false, false, false, "127.0.0.1", "", "v" + OtaManager.CURRENT_VERSION + " · Tap to Check",
             false, "", false, "", "Tap after pressing Hue Bridge link button",
             "", "",
@@ -81,106 +107,166 @@ public final class PanelView extends View {
 
     private int activeTab = 0; // 0=Climate, 1=Lights, 2=Music, 3=Sensors, 4=System
     private int lightPage = 0;
-    private int speakerPage = 0;
+    private int colorTempIdx = 1; // 0=2200K, 1=2700K, 2=3500K, 3=5000K
+    private int hueGroupIdx = 0;
     private long tokenRevealUntilMonoMs = 0L;
-    private float downX = -1f, downY = -1f;
+    private long rotateConfirmUntilMonoMs = 0L;
+    private String pendingBindMac = null;
+    private long bindConfirmUntilMonoMs = 0L;
 
-    // Local-only drag state (owned strictly by UI thread)
-    private boolean draggingDial = false;
-    private double dialPreviewTargetC = 21.0;
+    // Strict DOWN -> UP hit-target tracking & single-pointer drag state
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
+    private String downTarget = null;
+    private float downX = -1f, downY = -1f;
+    private boolean holdFired = false;
+    private double holdDeltaC = 0.0;
+
     private String draggingLightId = null;
+    private boolean lightDragActivated = false;
     private float draggingLightPct = 100f;
+    private RectF draggingLightRect = null;
+
     private boolean draggingVolume = false;
+    private boolean volumeDragActivated = false;
     private float pendingVolume = 0.5f;
     private long lastDragDispatchMs = 0L;
 
-    // 720x720 layout rects
-    private final RectF modePillRect = new RectF(468, 22, 574, 64);
-    private final RectF quickLightRect = new RectF(584, 22, 694, 64);
-    private final RectF dialRect = new RectF(186, 102, 534, 450);
-    private final RectF btnMinus = new RectF(108, 376, 198, 466);
-    private final RectF btnPlus = new RectF(522, 376, 612, 466);
-    private final RectF[] presetRects = new RectF[4];
+    private final Runnable holdRepeatTask = new Runnable() {
+        @Override
+        public void run() {
+            if (snap.nightSleep) {
+                cancelAllGestures();
+                return;
+            }
+            if ("climate_minus".equals(downTarget) || "climate_plus".equals(downTarget)) {
+                holdFired = true;
+                actions.onUserInteraction();
+                actions.onDeltaTarget(holdDeltaC);
+                postDelayed(this, HOLD_REPEAT_MS);
+            }
+        }
+    };
+
+    // ---- Shared 720x720 physical-mm layout rects (header y=20..116, main y=132..472, sec y=488..584, nav y=600..696) ----
+    private final RectF hdrRoomMode = new RectF(24, 20, 248, 116);      // 224x96
+    private final RectF hdrQuick1 = new RectF(260, 20, 356, 116);       // 96x96 (Pause/Play or Sleep)
+    private final RectF hdrQuick2 = new RectF(364, 20, 460, 116);       // 96x96 (Next track)
+    private final RectF hdrRoomLights = new RectF(468, 20, 696, 116);   // 228x96 persistent room lights
+
+    private final RectF hdrHueGroup = new RectF(24, 20, 268, 116);      // 244x96
+    private final RectF hdrHueTemp = new RectF(280, 20, 456, 116);      // 176x96
+    private final RectF hdrCastSpeaker = new RectF(24, 20, 456, 116);   // 432x96
+
+    // Climate main (y=132..472) & presets (y=488..584)
+    private final RectF mainCard = new RectF(24, 132, 696, 472);
+    private final RectF visualArcRect = new RectF(176, 148, 544, 516);
+    private final RectF btnMinus = new RectF(44, 354, 172, 462);        // 128x108
+    private final RectF btnPlus = new RectF(548, 354, 676, 462);        // 128x108
+    private final RectF[] presetRects = new RectF[4];                   // 4 x 156x96
     private final String[] presetNames = {"schedule", "boost", "eco", "away"};
-    private final RectF[] tabRects = new RectF[5];
-    private final RectF[] hueGroupRects = new RectF[3];
-    private final RectF[] hueTileRects = new RectF[4];
-    private final RectF hueNextPageRect = new RectF(612, 86, 692, 138);
-    private final RectF[] colorTempRects = new RectF[4];
+    private final String[] presetLabels = {"Schedule", "Boost", "Eco", "Away"};
+
+    // Lights: 2x2 grid of 328x156 cards split into 100x156 Power + 16px dead gap + 212x156 Dimmer
+    private final RectF[] lightCardRects = new RectF[4];
+    private final RectF[] lightPowerRects = new RectF[4];
+    private final RectF[] lightDimRects = new RectF[4];
+    private final RectF huePairBtn = new RectF(108, 320, 612, 436);     // 504x116
+    private final RectF[] sceneRects = new RectF[4];                    // 4 x 156x96
     private final int[] colorTempMireks = {454, 370, 286, 200};
     private final String[] colorTempLabels = {"2200K", "2700K", "3500K", "5000K"};
-    private final RectF[] hueSceneRects = new RectF[4];
-    private final RectF huePairBtnRect = new RectF(120, 350, 600, 444);
-    private final RectF[] castSpeakerRects = new RectF[3];
-    private final RectF castNextPageRect = new RectF(624, 86, 692, 140);
-    private final RectF castPrevRect = new RectF(40, 326, 176, 418);
-    private final RectF castPlayRect = new RectF(196, 320, 384, 424);
-    private final RectF castNextRect = new RectF(404, 326, 540, 418);
-    private final RectF castStopRect = new RectF(560, 326, 680, 418);
-    private final RectF castVolBarRect = new RectF(28, 444, 566, 506);
-    private final RectF castMuteRect = new RectF(580, 444, 692, 506);
-    private final RectF[] castPresetRects = new RectF[3];
-    private final RectF[] bleSensorRects = new RectF[3];
-    private final RectF sysSleepRect = new RectF(28, 96, 348, 232);
-    private final RectF sysOtaRect = new RectF(372, 96, 692, 232);
-    private final RectF sysWifiRect = new RectF(28, 248, 692, 318);
-    private final RectF sysTokenRevealRect = new RectF(28, 332, 480, 396);
-    private final RectF sysTokenRotateRect = new RectF(496, 332, 692, 396);
 
-    public PanelView(Context ctx, UiActions actions) {
-        super(ctx);
+    // Music: transport (y=252..352) + volume (y=368..460) + presets (y=488..584)
+    private final RectF btnCastPrev = new RectF(44, 252, 176, 352);     // 132x100
+    private final RectF btnCastPlay = new RectF(192, 252, 416, 352);    // 224x100
+    private final RectF btnCastNext = new RectF(432, 252, 564, 352);    // 132x100
+    private final RectF btnCastStop = new RectF(580, 252, 676, 352);    // 96x100
+    private final RectF castVolBar = new RectF(44, 368, 536, 464);      // 492x96 (>=96px min!)
+    private final RectF btnCastMute = new RectF(552, 368, 676, 464);    // 124x96 (>=96px min!)
+    private final RectF[] castPresetRects = new RectF[3];               // 3 x 212x96
+
+    // Sensors & System: 4 clean 672x104 rows (y=132, 248, 364, 480)
+    private final RectF[] listRows = new RectF[4];
+    private final RectF sysTokenReveal = new RectF(24, 480, 468, 584);  // 444x104
+    private final RectF sysTokenRotate = new RectF(484, 480, 696, 584); // 212x104
+
+    // Bottom permanent 5-tab bar (y=600..696, 124x96 each)
+    private final RectF[] tabRects = new RectF[5];
+    private final String[] tabLabels = {"Climate", "Lights", "Music", "Sensors", "System"};
+
+    // Minute-based burn-in pixel shift offsets
+    private static final float[][] SLEEP_SHIFTS = {
+            {-22, -16}, {0, -22}, {22, -16}, {26, 0}, {22, 16}, {0, 22},
+            {-22, 16}, {-26, 0}, {-12, -10}, {12, -10}, {12, 10}, {-12, 10}
+    };
+
+    public PanelView(Context context, UiActions actions) {
+        super(context);
         this.actions = actions;
-        setBackgroundColor(Color.BLACK);
-        pStroke.setStyle(Paint.Style.STROKE);
-        pStroke.setStrokeCap(Paint.Cap.ROUND);
+        initRects();
+    }
 
+    private void initRects() {
         for (int i = 0; i < 4; i++) {
-            float x = 28 + i * 168;
-            presetRects[i] = new RectF(x, 526, x + 156, 594);
-            colorTempRects[i] = new RectF(x, 456, x + 156, 504);
-            hueSceneRects[i] = new RectF(x, 520, x + 156, 592);
+            float x = 24f + i * 172f;
+            presetRects[i] = new RectF(x, 488, x + 156f, 584);
+            sceneRects[i] = new RectF(x, 488, x + 156f, 584);
         }
-        for (int i = 0; i < 5; i++) {
-            float x = 20 + i * 138;
-            tabRects[i] = new RectF(x, 622, x + 128, 694);
+        for (int i = 0; i < 4; i++) {
+            float x = (i % 2 == 0) ? 24f : 368f;
+            float y = (i < 2) ? 132f : 304f;
+            lightCardRects[i] = new RectF(x, y, x + 328f, y + 156f);
+            lightPowerRects[i] = new RectF(x, y, x + 100f, y + 156f);
+            lightDimRects[i] = new RectF(x + 116f, y, x + 328f, y + 156f);
         }
         for (int i = 0; i < 3; i++) {
-            float x = 28 + i * 192;
-            hueGroupRects[i] = new RectF(x, 86, x + 184, 138);
-            castSpeakerRects[i] = new RectF(x, 86, x + 184, 140);
-            castPresetRects[i] = new RectF(28 + i * 224, 526, 28 + i * 224 + 212, 592);
-            bleSensorRects[i] = new RectF(28, 118 + i * 110, 692, 214 + i * 110);
+            float x = 24f + i * 228f;
+            castPresetRects[i] = new RectF(x, 488, x + 212f, 584);
         }
         for (int i = 0; i < 4; i++) {
-            int col = i % 2;
-            int row = i / 2;
-            float x = 28 + col * 344;
-            float y = 152 + row * 146;
-            hueTileRects[i] = new RectF(x, y, x + 320, y + 134);
+            float y = 132f + i * 116f;
+            listRows[i] = new RectF(24f, y, 696f, y + 104f);
+        }
+        for (int i = 0; i < 5; i++) {
+            float x = 24f + i * 136f;
+            tabRects[i] = new RectF(x, 600f, x + 124f, 696f);
         }
     }
 
-    /** Thread-safe monotonic snapshot publication (ignores out-of-order stale snapshots M5). */
     public void postSnapshot(final ThermostatService.UiSnapshot next) {
         if (next == null) return;
         post(new Runnable() {
             @Override
             public void run() {
-                if (next.seq >= lastSnapshotSeq) {
-                    lastSnapshotSeq = next.seq;
-                    snap = next;
-                    invalidate();
+                if (next.seq < lastSnapshotSeq) return;
+                boolean wokeFromSleep = snap.nightSleep && !next.nightSleep;
+                boolean enteredSleep = !snap.nightSleep && next.nightSleep;
+                lastSnapshotSeq = next.seq;
+                snap = next;
+                if (enteredSleep) {
+                    cancelAllGestures(); // Never let hold-repeat or drag survive into Night Sleep!
                 }
+                if (wokeFromSleep) {
+                    activeTab = 0; // Always wake into Climate (never into System controls)
+                }
+                if (!draggingVolume) {
+                    pendingVolume = snap.mediaSnap.volumeLevel;
+                }
+                invalidate();
             }
         });
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        cancelAllGestures();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     protected void onDraw(Canvas c) {
-        float sx = getWidth() / 720f;
-        float sy = getHeight() / 720f;
+        super.onDraw(c);
         c.save();
-        c.scale(sx, sy);
+        c.scale(getWidth() / 720f, getHeight() / 720f);
 
         if (snap.nightSleep) {
             drawNightSleep(c);
@@ -188,762 +274,1113 @@ public final class PanelView extends View {
             return;
         }
 
-        c.drawColor(0xFF07090D);
-        drawTopBar(c);
+        c.drawColor(COL_BG);
+        drawHeader(c);
+
         if (activeTab == 0) drawClimateTab(c);
-        else if (activeTab == 1) drawHueTab(c);
+        else if (activeTab == 1) drawLightsTab(c);
         else if (activeTab == 2) drawMusicTab(c);
         else if (activeTab == 3) drawSensorsTab(c);
         else drawSystemTab(c);
-        drawBottomTabs(c);
+
+        drawBottomNav(c);
         c.restore();
     }
 
+    // ---- Night Sleep Mode ----
+
     private void drawNightSleep(Canvas c) {
         c.drawColor(Color.BLACK);
-        long minSlot = (System.currentTimeMillis() / 60_000L) % 12L;
-        float ox = ((minSlot % 4L) - 1.5f) * 14f;
-        float oy = ((minSlot / 4L) - 1.0f) * 14f;
-        pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(0xFF281A10);
-        pText.setTextSize(112f);
-        c.drawText(clockFmt.format(new Date()), 360f + ox, 336f + oy, pText);
+        int idx = (int) ((System.currentTimeMillis() / 60000L) % SLEEP_SHIFTS.length);
+        float sx = SLEEP_SHIFTS[idx][0];
+        float sy = SLEEP_SHIFTS[idx][1];
 
-        pText.setColor(0xFF362214);
-        pText.setTextSize(30f);
-        String tempStr = snap.decision.currentTempC == null
-                ? "--.-°"
-                : String.format(Locale.US, "%.1f°", snap.decision.currentTempC);
-        c.drawText(tempStr + " · " + snap.decision.state, 360f + ox, 404f + oy, pText);
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setFakeBoldText(false);
+        pText.setColor(COL_NIGHT_AMBER);
+        pText.setTextSize(144f);
+        c.drawText(clockFmt.format(new Date()), 360f + sx, 340f + sy, pText);
+
+        ThermostatEngine.Decision dec = snap.decision;
+        boolean fault = hasVisibleFault();
+        String tempStr = dec.currentTempC != null ? String.format(Locale.US, "%.1f°", dec.currentTempC) : "--.-°";
+        String stateStr = humanFaultOrState();
+        pText.setColor(fault ? COL_FAULT : COL_NIGHT_AMBER);
+        pText.setFakeBoldText(fault);
+        pText.setTextSize(fault ? 36f : 46f);
+        String line = fault ? stateStr : (tempStr + " · " + stateStr);
+        c.drawText(fitText(line, 640f, pText), 360f + sx, 422f + sy, pText);
+
+        pText.setFakeBoldText(false);
+        pText.setColor(COL_NIGHT_HINT);
+        pText.setTextSize(26f);
+        c.drawText("Tap anywhere to wake", 360f + sx, 640f, pText);
     }
 
-    private void drawTopBar(Canvas c) {
+    // ---- Shared Header (y: 20..116, >=96 px touch targets) ----
+
+    private void drawHeader(Canvas c) {
+        // Persistent top-right Room Lights Toggle (228x96 px) on EVERY awake tab
+        HueBridgeClient.GroupState primary = resolvePrimaryGroup();
+        boolean lightsOn = primary != null && primary.on;
+        boolean lightsPressed = "hdr_lights".equals(downTarget);
+        drawCard(c, hdrRoomLights, 22f,
+                lightsPressed ? COL_AMBER : (lightsOn ? COL_SELECTED : COL_SURFACE),
+                lightsOn ? COL_AMBER : COL_BORDER, lightsOn ? 2.5f : 1.5f);
+        drawBulbIcon(c, hdrRoomLights.left + 40f, hdrRoomLights.centerY(), 20f,
+                lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_MUTED));
         pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(25f);
-        c.drawText(snap.roomName + "  ·  " + clockFmt.format(new Date()), 30f, 52f, pText);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(26f);
+        pText.setColor(lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_TEXT));
+        c.drawText(snap.huePaired ? (lightsOn ? "Lights ON" : "Lights") : "Pair Hue",
+                hdrRoomLights.left + 72f, hdrRoomLights.centerY() + 9f, pText);
 
-        pFill.setColor(snap.decision.relayOn ? 0x38FF9F43 : 0xFF141A26);
-        c.drawRoundRect(modePillRect, 20, 20, pFill);
-        pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(snap.decision.relayOn ? 0xFFFF9F43 : 0xFF8C97AC);
-        pText.setTextSize(19f);
-        c.drawText(snap.mode.toUpperCase(Locale.US), modePillRect.centerX(), modePillRect.centerY() + 7f, pText);
+        if (activeTab == 0) {
+            // Room + HVAC Mode card (224x96)
+            boolean modePressed = "hdr_mode".equals(downTarget);
+            drawCard(c, hdrRoomMode, 22f, modePressed ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(26f);
+            pText.setColor(COL_TEXT);
+            c.drawText(fitText(snap.roomName, 192f, pText), hdrRoomMode.left + 18f, hdrRoomMode.top + 42f, pText);
+            pText.setTextSize(22f);
+            pText.setColor("off".equals(snap.mode) ? COL_MUTED : COL_AMBER);
+            c.drawText("Mode: " + snap.mode.toUpperCase(Locale.US), hdrRoomMode.left + 18f, hdrRoomMode.top + 76f, pText);
 
-        boolean primaryOn = isPrimaryRoomLightOn();
-        pFill.setColor(primaryOn ? 0x44FFCA58 : 0xFF141A26);
-        c.drawRoundRect(quickLightRect, 20, 20, pFill);
-        pText.setColor(primaryOn ? 0xFFFFD369 : 0xFF8C97AC);
-        c.drawText(primaryOn ? "LIGHTS ON" : "LIGHTS", quickLightRect.centerX(), quickLightRect.centerY() + 7f, pText);
-    }
-
-    private boolean isPrimaryRoomLightOn() {
-        List<HueBridgeClient.GroupState> groups = snap.hueGroups;
-        if (!groups.isEmpty()) {
-            if (snap.huePrimaryGroupId != null && !snap.huePrimaryGroupId.isEmpty()) {
-                for (HueBridgeClient.GroupState g : groups) {
-                    if (snap.huePrimaryGroupId.equals(g.groupId)) return g.on;
+            // Quick shortcut buttons: 1-tap Music Pause/Play & Next when Cast active, else Night Sleep!
+            CastClient.MediaSnapshot ms = snap.mediaSnap;
+            boolean castActive = ms.connected && ("PLAYING".equals(ms.playerState) || "PAUSED".equals(ms.playerState));
+            if (castActive) {
+                boolean p1 = "hdr_cast_pp".equals(downTarget);
+                boolean p2 = "hdr_cast_next".equals(downTarget);
+                drawCard(c, hdrQuick1, 22f, p1 ? COL_AMBER : COL_SELECTED, COL_AMBER, 2f);
+                if ("PLAYING".equals(ms.playerState)) {
+                    drawPauseIcon(c, hdrQuick1.centerX(), hdrQuick1.centerY(), 18f, p1 ? COL_BG : COL_AMBER);
+                } else {
+                    drawPlayIcon(c, hdrQuick1.centerX(), hdrQuick1.centerY(), 18f, p1 ? COL_BG : COL_AMBER);
                 }
+                drawCard(c, hdrQuick2, 22f, p2 ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
+                drawNextIcon(c, hdrQuick2.centerX(), hdrQuick2.centerY(), 18f, COL_TEXT);
+            } else {
+                boolean ps = "hdr_sleep".equals(downTarget);
+                drawCard(c, hdrQuick1, 22f, ps ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
+                drawMoonIcon(c, hdrQuick1.centerX(), hdrQuick1.centerY(), 18f, COL_MUTED);
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setFakeBoldText(false);
+                pText.setTextSize(28f);
+                pText.setColor(COL_MUTED);
+                c.drawText(clockFmt.format(new Date()), hdrQuick2.centerX(), hdrQuick2.centerY() + 10f, pText);
             }
-            return groups.get(0).on;
+        } else if (activeTab == 1) {
+            // Hue Group cycler (244x96) + Color Temp cycler (176x96)
+            List<HueBridgeClient.GroupState> groups = snap.hueGroups;
+            String grpLabel = "Rooms";
+            boolean grpOn = false;
+            if (!groups.isEmpty()) {
+                HueBridgeClient.GroupState g = groups.get(hueGroupIdx % groups.size());
+                grpLabel = g.name;
+                grpOn = g.on;
+            }
+            drawCard(c, hdrHueGroup, 22f,
+                    "hdr_hue_group".equals(downTarget) ? COL_SELECTED : COL_SURFACE,
+                    grpOn ? COL_AMBER : COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(COL_TEXT);
+            c.drawText(fitText(grpLabel, 210f, pText), hdrHueGroup.left + 16f, hdrHueGroup.top + 42f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(20f);
+            pText.setColor(COL_MUTED);
+            c.drawText(groups.size() > 1 ? "Tap to switch room" : "Philips Hue v2",
+                    hdrHueGroup.left + 16f, hdrHueGroup.top + 74f, pText);
+
+            drawCard(c, hdrHueTemp, 22f,
+                    "hdr_hue_temp".equals(downTarget) ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(COL_AMBER);
+            c.drawText(colorTempLabels[colorTempIdx], hdrHueTemp.centerX(), hdrHueTemp.top + 44f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(COL_MUTED);
+            c.drawText("White Tone", hdrHueTemp.centerX(), hdrHueTemp.top + 74f, pText);
+        } else if (activeTab == 2) {
+            // Google Cast Speaker / Group selector (432x96)
+            CastClient.MediaSnapshot ms = snap.mediaSnap;
+            drawCard(c, hdrCastSpeaker, 22f,
+                    "hdr_cast_spk".equals(downTarget) ? COL_SELECTED : COL_SURFACE,
+                    ms.connected ? COL_AMBER : COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(26f);
+            pText.setColor(COL_TEXT);
+            String spkTitle = (ms.speakerName != null && !ms.speakerName.isEmpty()) ? ms.speakerName : "No Cast Speaker";
+            c.drawText(fitText(spkTitle, 396f, pText), hdrCastSpeaker.left + 18f, hdrCastSpeaker.top + 44f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(20f);
+            pText.setColor(ms.connected ? COL_HEALTHY : COL_MUTED);
+            int nSpk = snap.castSpeakers.size();
+            String sub = ms.connected
+                    ? ("Connected · " + (nSpk > 1 ? "Tap to switch (" + nSpk + ")" : "Cast v2 LAN"))
+                    : (nSpk > 0 ? "Tap to connect (" + nSpk + " found)" : "Discovering Google Home...");
+            c.drawText(sub, hdrCastSpeaker.left + 18f, hdrCastSpeaker.top + 76f, pText);
+        } else {
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(34f);
+            pText.setColor(COL_TEXT);
+            c.drawText(activeTab == 3 ? "Sensors & BLE" : "System", 28f, 64f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(22f);
+            pText.setColor(COL_MUTED);
+            c.drawText(snap.roomName + " · " + clockFmt.format(new Date()), 28f, 98f, pText);
         }
-        return false;
     }
+
+    // ---- Tab 0: Climate (152 px temp, 68 px target, 128x108 +/- buttons, subtle visual arc) ----
 
     private void drawClimateTab(Canvas c) {
         ThermostatEngine.Decision dec = snap.decision;
-        double displayTarget = draggingDial ? dialPreviewTargetC : dec.activeTargetC;
+        boolean fault = hasVisibleFault();
+        boolean heating = dec.relayOn && !fault;
 
-        pStroke.setStrokeWidth(24f);
-        pStroke.setColor(0xFF1A2230);
-        c.drawArc(dialRect, 140f, 260f, false, pStroke);
+        drawCard(c, mainCard, 28f, fault ? COL_FAULT_BG : COL_CARD,
+                fault ? COL_FAULT : (heating ? COL_AMBER_DIM : COL_BORDER), fault ? 2.5f : 1.5f);
 
-        float frac = (float) Math.max(0.0, Math.min(1.0, (displayTarget - 10.0) / 20.0));
-        int arcColor = (snap.actuatorFault || snap.configCorrupt || dec.overtempLatched) ? 0xFFFF4D4F
-                : ("frost_protect".equals(dec.state) ? 0xFF5CC8FF
-                : (dec.relayOn ? 0xFFFF8C2E : 0xFF475569));
-        pStroke.setColor(arcColor);
-        c.drawArc(dialRect, 140f, 260f * frac, false, pStroke);
+        // Subtle NON-INTERACTIVE glowing visual temperature progress arc (purely decorative — zero touch trap!)
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(7f);
+        pStroke.setStrokeCap(Paint.Cap.ROUND);
+        pStroke.setColor(Color.parseColor("#1D2633"));
+        c.drawArc(visualArcRect, 195f, 150f, false, pStroke);
+        double ratio = Math.max(0.0, Math.min(1.0, (dec.activeTargetC - 10.0) / 18.0));
+        pStroke.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_HEALTHY));
+        c.drawArc(visualArcRect, 195f, (float) (150.0 * ratio), false, pStroke);
 
-        double thumbRad = Math.toRadians(140.0 + 260.0 * frac);
-        float tx = dialRect.centerX() + (float) (Math.cos(thumbRad) * (dialRect.width() / 2f));
-        float ty = dialRect.centerY() + (float) (Math.sin(thumbRad) * (dialRect.height() / 2f));
-        pFill.setColor(0xFFF3F6FB);
-        c.drawCircle(tx, ty, 15f, pFill);
-
+        // 152 px primary current temperature (readable across a 2-3 m bedroom!)
         pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(92f);
-        String curStr = dec.currentTempC == null
-                ? "--.-°"
-                : String.format(Locale.US, "%.1f°", dec.currentTempC);
-        c.drawText(curStr, 360f, 294f, pText);
+        pText.setFakeBoldText(false);
+        pText.setTextSize(152f);
+        pText.setColor(COL_TEXT);
+        String curStr = dec.currentTempC != null ? String.format(Locale.US, "%.1f°", dec.currentTempC) : "--.-°";
+        c.drawText(curStr, 360f, 290f, pText);
 
-        pText.setColor(0xFF8C97AC);
-        pText.setTextSize(21f);
-        String srcLabel = ThermostatEngine.SRC_BLE.equals(dec.activeSensor) ? "BLU H&T"
-                : (ThermostatEngine.SRC_MQTT.equals(dec.activeSensor) ? "MQTT"
-                : (ThermostatEngine.SRC_SHT3X.equals(dec.activeSensor) ? "SHT3x" : "NO SENSOR"));
-        String humStr = Double.isNaN(snap.humidityPct) ? "--%" : String.format(Locale.US, "%.0f%%", snap.humidityPct);
-        c.drawText(String.format(Locale.US, "%s · %s RH · %s", srcLabel, humStr, dec.state.toUpperCase(Locale.US)),
-                360f, 336f, pText);
-
-        pText.setColor(draggingDial ? 0xFFFFD369 : 0xFFFF9F43);
-        pText.setTextSize(32f);
-        c.drawText(String.format(Locale.US, "Target %.1f°", displayTarget), 360f, 392f, pText);
-
-        if (snap.configCorrupt) {
-            pFill.setColor(0x55FF3B30);
-            c.drawRoundRect(new RectF(170, 408, 550, 442), 12, 12, pFill);
-            pText.setColor(0xFFFF6961);
-            pText.setTextSize(18f);
-            c.drawText("CONFIG FAULT — HEATING DISABLED", 360f, 431f, pText);
-        } else if (snap.actuatorFault) {
-            pFill.setColor(0x55FF3B30);
-            c.drawRoundRect(new RectF(180, 408, 540, 442), 12, 12, pFill);
-            pText.setColor(0xFFFF6961);
-            pText.setTextSize(18f);
-            c.drawText("ACTUATOR FAULT — CHECK RELAY", 360f, 431f, pText);
-        } else if (dec.overtempLatched) {
-            pFill.setColor(0x55FF3B30);
-            c.drawRoundRect(new RectF(170, 408, 550, 442), 12, 12, pFill);
-            pText.setColor(0xFFFF6961);
-            pText.setTextSize(18f);
-            c.drawText("OVERTEMP LATCHED — COOLING DOWN", 360f, 431f, pText);
-        } else if (dec.sensorDisagreement) {
-            pFill.setColor(0x44FF9F43);
-            c.drawRoundRect(new RectF(180, 408, 540, 442), 12, 12, pFill);
-            pText.setColor(0xFFFFD369);
-            pText.setTextSize(17f);
-            c.drawText("SENSOR MISMATCH — SAFETY GUARD ON", 360f, 431f, pText);
+        // 36 px human-readable status + humidity (or bold fault banner)
+        pText.setFakeBoldText(fault || heating);
+        pText.setTextSize(fault ? 30f : 34f);
+        pText.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_MUTED));
+        String statusLine;
+        if (fault) {
+            statusLine = humanFaultOrState();
+        } else {
+            String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% RH", snap.humidityPct);
+            String manualTag = "manual".equals(snap.preset) ? " · Manual" : "";
+            statusLine = humanFaultOrState() + rh + manualTag;
         }
+        c.drawText(fitText(statusLine, 636f, pText), 360f, 340f, pText);
 
-        // Tactile - / + buttons
-        pFill.setColor(0xFF141B27);
-        c.drawRoundRect(btnMinus, 45, 45, pFill);
-        c.drawRoundRect(btnPlus, 45, 45, pFill);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(48f);
-        c.drawText("−", btnMinus.centerX(), btnMinus.centerY() + 16f, pText);
-        c.drawText("+", btnPlus.centerX(), btnPlus.centerY() + 16f, pText);
+        // Setpoint control row: 128x108 px [-]   68 px Target   128x108 px [+]
+        boolean minusDown = "climate_minus".equals(downTarget);
+        boolean plusDown = "climate_plus".equals(downTarget);
+        drawCard(c, btnMinus, 26f, minusDown ? COL_AMBER : COL_SURFACE,
+                minusDown ? COL_AMBER : COL_BORDER, 2f);
+        drawCard(c, btnPlus, 26f, plusDown ? COL_AMBER : COL_SURFACE,
+                plusDown ? COL_AMBER : COL_BORDER, 2f);
 
+        pText.setFakeBoldText(false);
+        pText.setTextSize(64f);
+        pText.setColor(minusDown ? COL_BG : COL_TEXT);
+        c.drawText("−", btnMinus.centerX(), btnMinus.centerY() + 21f, pText);
+        pText.setColor(plusDown ? COL_BG : COL_TEXT);
+        c.drawText("+", btnPlus.centerX(), btnPlus.centerY() + 21f, pText);
+
+        // 68 px target temperature + explicit preset/manual sub-label
+        pText.setFakeBoldText(true);
+        pText.setTextSize(68f);
+        pText.setColor(COL_AMBER);
+        c.drawText(String.format(Locale.US, "%.1f°", dec.activeTargetC), 360f, 422f, pText);
+
+        pText.setFakeBoldText(false);
+        pText.setTextSize(21f);
+        pText.setColor(COL_MUTED);
+        String tgtSub = "TARGET · " + snap.preset.toUpperCase(Locale.US);
+        if (dec.openWindowPaused) tgtSub = "OPEN WINDOW PAUSED";
+        else if (dec.earlyStartActive) tgtSub = "EARLY START ACTIVE";
+        c.drawText(tgtSub, 360f, 454f, pText);
+
+        // Secondary row: 4 x 156x96 px preset buttons
         for (int i = 0; i < 4; i++) {
             boolean active = presetNames[i].equals(snap.preset);
-            pFill.setColor(active ? 0x38FF9F43 : 0xFF131823);
-            c.drawRoundRect(presetRects[i], 18, 18, pFill);
-            pText.setColor(active ? 0xFFFF9F43 : 0xFF8C97AC);
-            pText.setTextSize(22f);
-            c.drawText(presetNames[i].toUpperCase(Locale.US), presetRects[i].centerX(), presetRects[i].centerY() + 8f, pText);
+            boolean pressed = ("preset_" + i).equals(downTarget);
+            drawCard(c, presetRects[i], 22f,
+                    pressed ? COL_AMBER : (active ? COL_SELECTED : COL_SURFACE),
+                    active ? COL_AMBER : COL_BORDER, active ? 2.5f : 1.5f);
+            pText.setFakeBoldText(active || pressed);
+            pText.setTextSize(26f);
+            pText.setColor(pressed ? COL_BG : (active ? COL_AMBER : COL_MUTED));
+            c.drawText(presetLabels[i], presetRects[i].centerX(), presetRects[i].centerY() + 9f, pText);
         }
     }
 
-    private void drawHueTab(Canvas c) {
+    // ---- Tab 1: Lights (Separated 100x156 Power + 16px dead gap + 212x156 drag-only dimmer) ----
+
+    private void drawLightsTab(Canvas c) {
         if (!snap.huePaired) {
-            RectF card = new RectF(44, 120, 676, 490);
-            pFill.setColor(0xFF131823);
-            c.drawRoundRect(card, 24, 24, pFill);
+            drawCard(c, mainCard, 28f, COL_CARD, COL_BORDER, 1.5f);
             pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(0xFFF3F6FB);
-            pText.setTextSize(32f);
-            c.drawText("Philips Hue Bridge v2 (Local)", 360f, 196f, pText);
-            pText.setColor(0xFF8C97AC);
-            pText.setTextSize(22f);
-            String found = snap.discoveredHueIp.isEmpty()
-                    ? "Scanning LAN (_hue._tcp.) or enter IP at :" + 8021
+            pText.setFakeBoldText(true);
+            pText.setTextSize(36f);
+            pText.setColor(COL_TEXT);
+            c.drawText("Local Philips Hue Bridge v2", 360f, 212f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(24f);
+            pText.setColor(COL_MUTED);
+            String ipMsg = snap.discoveredHueIp.isEmpty()
+                    ? "Searching LAN (_hue._tcp.) — or set IP at :8021"
                     : "Discovered Bridge: " + snap.discoveredHueIp;
-            c.drawText(found, 360f, 250f, pText);
-            c.drawText(snap.huePairStatus, 360f, 296f, pText);
+            c.drawText(fitText(ipMsg, 630f, pText), 360f, 260f, pText);
+            c.drawText(fitText(snap.huePairStatus, 630f, pText), 360f, 294f, pText);
 
-            pFill.setColor(0xFFFF9F43);
-            c.drawRoundRect(huePairBtnRect, 20, 20, pFill);
-            pText.setColor(0xFF07090D);
-            pText.setTextSize(24f);
-            c.drawText("PRESS LINK BUTTON → TAP TO PAIR", huePairBtnRect.centerX(), huePairBtnRect.centerY() + 9f, pText);
+            boolean pressed = "hue_pair".equals(downTarget);
+            drawCard(c, huePairBtn, 26f, pressed ? COL_AMBER : COL_SELECTED, COL_AMBER, 2.5f);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(28f);
+            pText.setColor(pressed ? COL_BG : COL_AMBER);
+            c.drawText("Press Bridge Button → Pair", huePairBtn.centerX(), huePairBtn.centerY() + 10f, pText);
             return;
         }
 
-        if (snap.hueLights.isEmpty()) {
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(0xFF8C97AC);
-            pText.setTextSize(24f);
-            c.drawText("Hue paired · Syncing lights (" + snap.huePairStatus + ")...", 360f, 320f, pText);
-            return;
-        }
+        List<HueBridgeClient.LightState> lights = snap.hueLights;
+        int pageCount = Math.max(1, (lights.size() + 3) / 4);
+        if (lightPage >= pageCount) lightPage = 0;
+        int offset = lightPage * 4;
 
-        // Room/Zone quick toggles + page button if >4 lights
-        for (int i = 0; i < Math.min(3, snap.hueGroups.size()); i++) {
-            HueBridgeClient.GroupState g = snap.hueGroups.get(i);
-            RectF r = hueGroupRects[i];
-            pFill.setColor(g.on ? 0x38FFCA58 : 0xFF141A26);
-            c.drawRoundRect(r, 16, 16, pFill);
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(g.on ? 0xFFFFD369 : 0xFF8C97AC);
-            pText.setTextSize(18f);
-            String label = g.name.length() > 11 ? g.name.substring(0, 10) + "…" : g.name;
-            c.drawText(label + (g.on ? " ON" : ""), r.centerX(), r.centerY() + 7f, pText);
-        }
-        if (snap.hueLights.size() > 4) {
-            pFill.setColor(0xFF1A2232);
-            c.drawRoundRect(hueNextPageRect, 14, 14, pFill);
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(0xFFF3F6FB);
-            pText.setTextSize(18f);
-            int pages = (snap.hueLights.size() + 3) / 4;
-            c.drawText((lightPage % pages + 1) + "/" + pages + " ▸", hueNextPageRect.centerX(), hueNextPageRect.centerY() + 6f, pText);
-        }
+        for (int i = 0; i < 4; i++) {
+            if (offset + i >= lights.size()) continue;
+            HueBridgeClient.LightState l = lights.get(offset + i);
+            boolean isDragging = l.id.equals(draggingLightId) && lightDragActivated;
+            float bri = isDragging ? draggingLightPct : l.brightness;
+            boolean on = isDragging || l.on;
 
-        int pages = Math.max(1, (snap.hueLights.size() + 3) / 4);
-        int startIdx = (lightPage % pages) * 4;
-        for (int i = 0; i < 4 && (startIdx + i) < snap.hueLights.size(); i++) {
-            HueBridgeClient.LightState l = snap.hueLights.get(startIdx + i);
-            RectF r = hueTileRects[i];
-            boolean isDraggingThis = l.id.equals(draggingLightId);
-            boolean on = isDraggingThis || l.on;
-            float bri = isDraggingThis ? draggingLightPct : l.brightness;
+            // Left 100x156 dedicated Power button
+            RectF pwr = lightPowerRects[i];
+            boolean pwrPressed = ("light_pwr_" + i).equals(downTarget);
+            drawCard(c, pwr, 22f,
+                    pwrPressed ? COL_AMBER : (on ? COL_SELECTED : COL_SURFACE),
+                    on ? COL_AMBER : COL_BORDER, on ? 2.5f : 1.5f);
+            drawBulbIcon(c, pwr.centerX(), pwr.top + 62f, 22f,
+                    pwrPressed ? COL_BG : (on ? COL_AMBER : COL_MUTED));
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(22f);
+            pText.setColor(pwrPressed ? COL_BG : (on ? COL_AMBER : COL_MUTED));
+            c.drawText(on ? "ON" : "OFF", pwr.centerX(), pwr.bottom - 26f, pText);
 
-            pFill.setColor(on ? 0xFF211C15 : 0xFF131823);
-            c.drawRoundRect(r, 20, 20, pFill);
+            // Right 212x156 dedicated drag-only Dimmer surface (16px dead gap to the left!)
+            RectF dim = lightDimRects[i];
+            drawCard(c, dim, 22f, COL_CARD, isDragging ? COL_AMBER : COL_BORDER, isDragging ? 2.5f : 1.5f);
             pText.setTextAlign(Paint.Align.LEFT);
-            pText.setColor(0xFFF3F6FB);
-            pText.setTextSize(23f);
-            String nm = l.name.length() > 18 ? l.name.substring(0, 17) + "…" : l.name;
-            c.drawText(nm, r.left + 18, r.top + 42, pText);
-            pText.setColor(on ? 0xFFFFCA58 : 0xFF6B7280);
-            pText.setTextSize(19f);
-            c.drawText(on ? String.format(Locale.US, "ON · %d%% (slide to dim)", Math.round(bri)) : "OFF (tap)", r.left + 18, r.top + 74, pText);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(26f);
+            pText.setColor(COL_TEXT);
+            c.drawText(fitText(l.name, 184f, pText), dim.left + 14f, dim.top + 44f, pText);
 
-            RectF barBg = new RectF(r.left + 18, r.bottom - 34, r.right - 18, r.bottom - 14);
-            pFill.setColor(0xFF1E2636);
-            c.drawRoundRect(barBg, 10, 10, pFill);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(24f);
+            pText.setColor(on ? COL_AMBER : COL_MUTED);
+            c.drawText(on ? (Math.round(bri) + "% · Drag") : "Off · Drag", dim.left + 14f, dim.top + 82f, pText);
+
+            // Dimmer bar inside dimmer card
+            RectF barBg = new RectF(dim.left + 14f, dim.bottom - 38f, dim.right - 14f, dim.bottom - 18f);
+            pFill.setColor(COL_SURFACE);
+            c.drawRoundRect(barBg, 10f, 10f, pFill);
             if (on) {
-                float w = barBg.width() * Math.max(0.05f, Math.min(1.0f, bri / 100f));
-                pFill.setColor(0xFFFFCA58);
-                c.drawRoundRect(new RectF(barBg.left, barBg.top, barBg.left + w, barBg.bottom), 10, 10, pFill);
+                float fillW = Math.max(14f, barBg.width() * (Math.max(1f, Math.min(100f, bri)) / 100f));
+                pFill.setColor(COL_AMBER);
+                c.drawRoundRect(new RectF(barBg.left, barBg.top, barBg.left + fillW, barBg.bottom), 10f, 10f, pFill);
             }
         }
 
-        for (int i = 0; i < 4; i++) {
-            pFill.setColor(0xFF141A26);
-            c.drawRoundRect(colorTempRects[i], 14, 14, pFill);
+        // Secondary row: up to 4 favorite scenes (or 3 scenes + Page switcher if >4 lights)
+        List<HueBridgeClient.SceneState> scenes = snap.hueScenes;
+        int sceneSlots = pageCount > 1 ? 3 : 4;
+        for (int i = 0; i < sceneSlots; i++) {
+            if (i >= scenes.size()) continue;
+            HueBridgeClient.SceneState s = scenes.get(i);
+            boolean pressed = ("scene_" + i).equals(downTarget);
+            drawCard(c, sceneRects[i], 22f, pressed ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
             pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(i == 0 ? 0xFFFFA94D : (i == 1 ? 0xFFFFD369 : (i == 2 ? 0xFFE2E8F0 : 0xFF93C5FD)));
-            pText.setTextSize(19f);
-            c.drawText(colorTempLabels[i], colorTempRects[i].centerX(), colorTempRects[i].centerY() + 7f, pText);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(pressed ? COL_BG : COL_TEXT);
+            c.drawText(fitText(s.name, 138f, pText), sceneRects[i].centerX(), sceneRects[i].centerY() + 8f, pText);
         }
-
-        for (int i = 0; i < Math.min(4, snap.hueScenes.size()); i++) {
-            HueBridgeClient.SceneState sc = snap.hueScenes.get(i);
-            pFill.setColor(sc.active ? 0x38FF9F43 : 0xFF131823);
-            c.drawRoundRect(hueSceneRects[i], 16, 16, pFill);
+        if (pageCount > 1) {
+            boolean pressed = "hue_page".equals(downTarget);
+            drawCard(c, sceneRects[3], 22f, pressed ? COL_AMBER : COL_SELECTED, COL_AMBER, 2f);
             pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(sc.active ? 0xFFFF9F43 : 0xFFF3F6FB);
-            pText.setTextSize(20f);
-            String nm = sc.name.length() > 11 ? sc.name.substring(0, 10) + "…" : sc.name;
-            c.drawText(nm, hueSceneRects[i].centerX(), hueSceneRects[i].centerY() + 7f, pText);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(pressed ? COL_BG : COL_AMBER);
+            c.drawText("Page " + (lightPage + 1) + "/" + pageCount, sceneRects[3].centerX(), sceneRects[3].centerY() + 8f, pText);
         }
     }
+
+    // ---- Tab 2: Music (Google Cast v2 / YouTube Music) ----
 
     private void drawMusicTab(Canvas c) {
         CastClient.MediaSnapshot ms = snap.mediaSnap;
-        if (snap.castSpeakers.isEmpty()) {
-            pFill.setColor(0xFF131823);
-            c.drawRoundRect(new RectF(28, 86, 692, 140), 16, 16, pFill);
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(0xFF8C97AC);
-            pText.setTextSize(19f);
-            String label = ms.host.isEmpty()
-                    ? "Scanning LAN for Google Home speakers (_googlecast._tcp.)"
-                    : ("Speaker: " + ms.speakerName + " (" + ms.host + ":" + ms.port + ")");
-            c.drawText(label, 360f, 120f, pText);
-        } else {
-            int pages = Math.max(1, (snap.castSpeakers.size() + 2) / 3);
-            int startIdx = (speakerPage % pages) * 3;
-            for (int i = 0; i < 3 && (startIdx + i) < snap.castSpeakers.size(); i++) {
-                CastClient.SpeakerInfo sp = snap.castSpeakers.get(startIdx + i);
-                RectF r = castSpeakerRects[i];
-                boolean active = sp.host.equals(ms.host) && sp.port == ms.port;
-                pFill.setColor(active ? 0x38FF5252 : 0xFF141A26);
-                c.drawRoundRect(r, 16, 16, pFill);
-                pText.setTextAlign(Paint.Align.CENTER);
-                pText.setColor(active ? 0xFFFF8A80 : 0xFF8C97AC);
-                pText.setTextSize(18f);
-                String nm = sp.name.length() > 12 ? sp.name.substring(0, 11) + "…" : sp.name;
-                c.drawText(nm, r.centerX(), r.centerY() + 7f, pText);
-            }
-            if (snap.castSpeakers.size() > 3) {
-                pFill.setColor(0xFF1A2232);
-                c.drawRoundRect(castNextPageRect, 14, 14, pFill);
-                pText.setTextAlign(Paint.Align.CENTER);
-                pText.setColor(0xFFF3F6FB);
-                pText.setTextSize(17f);
-                c.drawText((speakerPage % pages + 1) + "/" + pages + "▸", castNextPageRect.centerX(), castNextPageRect.centerY() + 6f, pText);
-            }
-        }
+        drawCard(c, mainCard, 28f, COL_CARD, ms.connected ? COL_AMBER_DIM : COL_BORDER, 1.5f);
 
-        RectF npCard = new RectF(28, 156, 692, 304);
-        pFill.setColor(0xFF131823);
-        c.drawRoundRect(npCard, 22, 22, pFill);
+        // Track title (46 px) + Artist/App (28 px)
+        pText.setTextAlign(Paint.Align.LEFT);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(42f);
+        pText.setColor(COL_TEXT);
+        String title = (ms.title != null && !ms.title.isEmpty()) ? ms.title
+                : (ms.connected ? (ms.appName.isEmpty() ? "Ready to Cast" : ms.appName) : "Speaker Offline");
+        c.drawText(fitText(title, 540f, pText), 48f, 192f, pText);
+
+        pText.setFakeBoldText(false);
+        pText.setTextSize(26f);
+        pText.setColor(COL_MUTED);
+        String sub = !ms.artist.isEmpty() ? (ms.artist + (ms.appName.isEmpty() ? "" : " · " + ms.appName))
+                : (ms.connected ? ms.playerState : "Select a Google Home speaker above");
+        c.drawText(fitText(sub, 624f, pText), 48f, 230f, pText);
+
+        // Transport row: Prev (132x100), Play/Pause (224x100), Next (132x100), Stop (96x100)
+        boolean canCtrl = ms.connected;
+        drawTransportBtn(c, btnCastPrev, "cast_prev", canCtrl, false);
+        drawPrevIcon(c, btnCastPrev.centerX(), btnCastPrev.centerY(), 20f,
+                canCtrl ? COL_TEXT : COL_BORDER);
 
         boolean playing = "PLAYING".equals(ms.playerState);
-        pFill.setColor(playing ? 0x38FF5252 : 0xFF1B2333);
-        c.drawRoundRect(new RectF(48, 174, 310, 210), 14, 14, pFill);
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(playing ? 0xFFFF8A80 : 0xFF8C97AC);
-        pText.setTextSize(18f);
-        String appBadge = ms.appName + " · " + (ms.connected ? ms.playerState : "OFFLINE");
-        if (appBadge.length() > 24) appBadge = appBadge.substring(0, 23) + "…";
-        c.drawText(appBadge, 62f, 198f, pText);
+        drawTransportBtn(c, btnCastPlay, "cast_play", canCtrl, true);
+        int playFg = "cast_play".equals(downTarget) ? COL_BG : (canCtrl ? COL_AMBER : COL_MUTED);
+        if (playing) drawPauseIcon(c, btnCastPlay.centerX(), btnCastPlay.centerY(), 22f, playFg);
+        else drawPlayIcon(c, btnCastPlay.centerX(), btnCastPlay.centerY(), 22f, playFg);
 
-        pText.setTextAlign(Paint.Align.RIGHT);
-        pText.setColor(0xFF7C879C);
-        pText.setTextSize(18f);
-        c.drawText(ms.speakerName, 672f, 198f, pText);
+        drawTransportBtn(c, btnCastNext, "cast_next", canCtrl, false);
+        drawNextIcon(c, btnCastNext.centerX(), btnCastNext.centerY(), 20f,
+                canCtrl ? COL_TEXT : COL_BORDER);
 
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(30f);
-        String title = ms.title == null || ms.title.isEmpty() ? "Ready for YouTube Music" : ms.title;
-        if (title.length() > 30) title = title.substring(0, 29) + "…";
-        c.drawText(title, 50f, 254f, pText);
+        drawTransportBtn(c, btnCastStop, "cast_stop", canCtrl, false);
+        drawStopIcon(c, btnCastStop.centerX(), btnCastStop.centerY(), 16f,
+                canCtrl ? COL_MUTED : COL_BORDER);
 
-        pText.setColor(0xFF9FB0C8);
-        pText.setTextSize(21f);
-        String sub = ms.artist == null || ms.artist.isEmpty()
-                ? (ms.connected ? "Cast YouTube Music to control playback" : "Set speaker IP at http://" + snap.localIp + ":8021")
-                : (ms.album.isEmpty() ? ms.artist : ms.artist + " · " + ms.album);
-        if (sub.length() > 44) sub = sub.substring(0, 43) + "…";
-        c.drawText(sub, 50f, 288f, pText);
-
-        pFill.setColor(0xFF161D2B);
-        c.drawRoundRect(castPrevRect, 20, 20, pFill);
-        c.drawRoundRect(castNextRect, 20, 20, pFill);
-        c.drawRoundRect(castStopRect, 20, 20, pFill);
-        pFill.setColor(playing ? 0xFFFF5252 : 0xFFFF9F43);
-        c.drawRoundRect(castPlayRect, 24, 24, pFill);
-
-        pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(24f);
-        c.drawText("PREV", castPrevRect.centerX(), castPrevRect.centerY() + 9f, pText);
-        c.drawText("NEXT", castNextRect.centerX(), castNextRect.centerY() + 9f, pText);
-        c.drawText("STOP", castStopRect.centerX(), castStopRect.centerY() + 9f, pText);
-        pText.setColor(0xFF07090D);
-        pText.setTextSize(28f);
-        c.drawText(playing ? "PAUSE" : "PLAY", castPlayRect.centerX(), castPlayRect.centerY() + 10f, pText);
-
+        // Volume slider (492x92) with SEPARATE high-contrast numeric readout outside fill!
         float vol = draggingVolume ? pendingVolume : ms.volumeLevel;
-        pFill.setColor(0xFF141A26);
-        c.drawRoundRect(castVolBarRect, 18, 18, pFill);
-        float fillW = Math.max(24f, castVolBarRect.width() * Math.max(0f, Math.min(1f, vol)));
-        pFill.setColor(ms.muted ? 0xFF3A4458 : 0xFFFF9F43);
-        c.drawRoundRect(new RectF(castVolBarRect.left, castVolBarRect.top, castVolBarRect.left + fillW, castVolBarRect.bottom), 18, 18, pFill);
+        int volPct = Math.round(Math.max(0f, Math.min(1f, vol)) * 100f);
+        drawCard(c, castVolBar, 22f, COL_SURFACE, draggingVolume ? COL_AMBER : COL_BORDER, 1.5f);
+        RectF track = new RectF(castVolBar.left + 20f, castVolBar.bottom - 30f, castVolBar.right - 20f, castVolBar.bottom - 14f);
+        pFill.setColor(COL_BG);
+        c.drawRoundRect(track, 8f, 8f, pFill);
+        float fillW = Math.max(12f, track.width() * Math.max(0f, Math.min(1f, vol)));
+        pFill.setColor(ms.muted ? COL_MUTED : COL_AMBER);
+        c.drawRoundRect(new RectF(track.left, track.top, track.left + fillW, track.bottom), 8f, 8f, pFill);
+
         pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(21f);
-        c.drawText(String.format(Locale.US, "Volume  %d%%%s", Math.round(vol * 100f), ms.muted ? "  (MUTED)" : ""),
-                castVolBarRect.left + 20, castVolBarRect.centerY() + 8f, pText);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(24f);
+        pText.setColor(COL_MUTED);
+        c.drawText("Volume", castVolBar.left + 20f, castVolBar.top + 38f, pText);
+        pText.setTextAlign(Paint.Align.RIGHT);
+        pText.setColor(COL_TEXT); // High-contrast >16:1 readout always above the fill!
+        c.drawText(ms.muted ? "MUTED" : (volPct + "%"), castVolBar.right - 20f, castVolBar.top + 38f, pText);
 
-        pFill.setColor(ms.muted ? 0x44FF5252 : 0xFF141A26);
-        c.drawRoundRect(castMuteRect, 18, 18, pFill);
+        boolean mutePressed = "cast_mute".equals(downTarget);
+        drawCard(c, btnCastMute, 22f,
+                mutePressed ? COL_AMBER : (ms.muted ? COL_FAULT_BG : COL_SURFACE),
+                ms.muted ? COL_FAULT : COL_BORDER, 1.5f);
         pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(ms.muted ? 0xFFFF8A80 : 0xFF8C97AC);
-        pText.setTextSize(20f);
-        c.drawText(ms.muted ? "UNMUTE" : "MUTE", castMuteRect.centerX(), castMuteRect.centerY() + 7f, pText);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(24f);
+        pText.setColor(mutePressed ? COL_BG : (ms.muted ? COL_FAULT : COL_TEXT));
+        c.drawText(ms.muted ? "Unmute" : "Mute", btnCastMute.centerX(), btnCastMute.centerY() + 8f, pText);
 
+        // 3 x 212x96 YouTube Music preset pills (via HA/MQTT)
         String[] presets = parsePresets(snap.castPresets);
         for (int i = 0; i < 3; i++) {
-            RectF r = castPresetRects[i];
-            pFill.setColor(0xFF131823);
-            c.drawRoundRect(r, 16, 16, pFill);
+            String label = i < presets.length ? presets[i] : "";
+            boolean pressed = ("cast_preset_" + i).equals(downTarget);
+            drawCard(c, castPresetRects[i], 22f, pressed ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
             pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(0xFFE2E8F0);
-            pText.setTextSize(20f);
-            String pn = presets[i].length() > 14 ? presets[i].substring(0, 13) + "…" : presets[i];
-            c.drawText("♪ " + pn, r.centerX(), r.centerY() + 7f, pText);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(pressed ? COL_BG : (label.isEmpty() ? COL_BORDER : COL_TEXT));
+            c.drawText(fitText(label.isEmpty() ? "—" : label, 188f, pText),
+                    castPresetRects[i].centerX(), castPresetRects[i].centerY() + 8f, pText);
         }
     }
 
-    private static String[] parsePresets(String csv) {
-        String[] out = {"Chill Mix", "Focus", "Morning"};
-        if (csv != null && !csv.trim().isEmpty()) {
-            String[] parts = csv.split(",");
-            for (int i = 0; i < 3; i++) {
-                String v = i < parts.length ? parts[i].trim() : "";
-                if (!v.isEmpty()) out[i] = v;
-            }
-        }
-        return out;
+    private void drawTransportBtn(Canvas c, RectF r, String id, boolean enabled, boolean accent) {
+        boolean pressed = id.equals(downTarget) && enabled;
+        int bg = pressed ? COL_AMBER : (accent && enabled ? COL_SELECTED : COL_SURFACE);
+        int border = accent && enabled ? COL_AMBER : COL_BORDER;
+        drawCard(c, r, 24f, bg, border, accent && enabled ? 2.5f : 1.5f);
     }
+
+    // ---- Tab 3: Sensors (4 x 672x104 rows, 2-tap BLE bind confirmation) ----
 
     private void drawSensorsTab(Canvas c) {
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFF8C97AC);
-        pText.setTextSize(18f);
-        String bleHdr = snap.bleLastError.isEmpty()
-                ? "Passive BTHome v2 (0xFCD2) · Tap sensor to bind"
-                : ("BLE Status: " + snap.bleLastError);
-        c.drawText(bleHdr, 32f, 104f, pText);
+        ThermostatEngine.Decision dec = snap.decision;
+        String curT = dec.currentTempC != null ? String.format(Locale.US, "%.1f °C", dec.currentTempC) : "No reading";
+        String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% RH", snap.humidityPct);
+        drawRow(c, listRows[0], "Active Room Sensor",
+                curT + rh + " · " + humanSensorName(dec.activeSensor),
+                dec.currentTempC != null ? COL_HEALTHY : COL_FAULT, false);
 
-        if (snap.bleSensors.isEmpty()) {
-            pFill.setColor(0xFF131823);
-            c.drawRoundRect(new RectF(28, 120, 692, 240), 20, 20, pFill);
-            pText.setColor(0xFFF3F6FB);
-            pText.setTextSize(24f);
-            c.drawText("Scanning for Shelly BLU H&T...", 50f, 168f, pText);
-            pText.setColor(0xFF8C97AC);
-            pText.setTextSize(19f);
-            c.drawText("Press BLU H&T button to wake; explicit MAC binding required.", 50f, 206f, pText);
+        String sht = Double.isNaN(snap.sht3xCompC) ? "SHT3x unavailable"
+                : String.format(Locale.US, "Comp %.1f° (Raw %.1f°) · CPU %s · Lux %s",
+                snap.sht3xCompC, snap.sht3xRawC,
+                Double.isNaN(snap.cpuTempC) ? "--" : String.format(Locale.US, "%.0f°", snap.cpuTempC),
+                Float.isNaN(snap.ambientLux) ? "--" : String.format(Locale.US, "%.0f lx", snap.ambientLux));
+        drawRow(c, listRows[1], "Internal Panel Diagnostics", sht, COL_MUTED, false);
+
+        List<BleBthomeScanner.DiscoveredSensor> ble = snap.bleSensors;
+        long nowMs = SystemClock.elapsedRealtime();
+        boolean hasBound = !snap.boundBleMac.isEmpty();
+        // Row 2: First discovered BLE sensor (or scanning status)
+        if (!ble.isEmpty()) {
+            BleBthomeScanner.DiscoveredSensor s = ble.get(0);
+            boolean bound = s.mac.equalsIgnoreCase(snap.boundBleMac);
+            boolean confirming = s.mac.equalsIgnoreCase(pendingBindMac) && nowMs < bindConfirmUntilMonoMs;
+            String title = (bound ? "BOUND · " : "") + "Shelly BLU H&T (" + s.mac + ")";
+            String detail = confirming
+                    ? "Tap again to confirm binding this sensor"
+                    : String.format(Locale.US, "%.1f °C · %.0f%% RH · Bat %d%% · %d dBm",
+                    s.temperatureC, s.humidityPct, s.batteryPct, s.rssi);
+            drawRow(c, listRows[2], title, detail, confirming ? COL_AMBER : (bound ? COL_HEALTHY : COL_MUTED),
+                    "ble_row_0".equals(downTarget) || bound || confirming);
         } else {
-            long nowMonoSec = SystemClock.elapsedRealtime() / 1000L;
-            for (int i = 0; i < Math.min(3, snap.bleSensors.size()); i++) {
-                BleBthomeScanner.DiscoveredSensor s = snap.bleSensors.get(i);
-                RectF r = bleSensorRects[i];
-                boolean bound = snap.boundBleMac.equalsIgnoreCase(s.mac);
-                pFill.setColor(bound ? 0xFF211C15 : 0xFF131823);
-                c.drawRoundRect(r, 18, 18, pFill);
-                pText.setTextAlign(Paint.Align.LEFT);
-                pText.setColor(0xFFF3F6FB);
-                pText.setTextSize(21f);
-                c.drawText(s.name + " [" + s.mac + "]" + (bound ? " ★ BOUND" : " (Tap)"), r.left + 18, r.top + 38, pText);
-                pText.setColor(0xFFFF9F43);
-                pText.setTextSize(19f);
-                long age = Math.max(0L, nowMonoSec - s.lastSeenMonoSec);
-                c.drawText(String.format(Locale.US, "%.1f°C · %.0f%% RH · Bat %d%% · %d dBm · %ds ago",
-                        s.temperatureC, s.humidityPct, s.batteryPct, s.rssi, age), r.left + 18, r.top + 74, pText);
-            }
+            String msg = !snap.bleLastError.isEmpty() ? snap.bleLastError
+                    : (!hasBound ? "Scanning passive BTHome v2 (0xFCD2)..." : "Waiting for bound " + snap.boundBleMac);
+            drawRow(c, listRows[2], "Shelly BLU H&T (BLE)", msg, COL_MUTED, false);
         }
-
-        RectF hwCard = new RectF(28, 456, 692, 594);
-        pFill.setColor(0xFF111620);
-        c.drawRoundRect(hwCard, 18, 18, pFill);
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(22f);
-        c.drawText("Internal SHT3x & MT6580 Health", 50f, 496f, pText);
-        pText.setColor(0xFF8C97AC);
-        pText.setTextSize(19f);
-        String shtLine = Double.isNaN(snap.sht3xCompC)
-                ? "SHT3x: UNAVAILABLE (no valid reading yet)"
-                : String.format(Locale.US, "SHT3x Comp: %.2f°C (Raw: %.2f°C) · %.0f%% RH",
-                        snap.sht3xCompC, snap.sht3xRawC, Double.isNaN(snap.humidityPct) ? 0.0 : snap.humidityPct);
-        c.drawText(shtLine, 50f, 534f, pText);
-        String cpuStr = Double.isNaN(snap.cpuTempC) ? "--.-°C" : String.format(Locale.US, "%.1f°C", snap.cpuTempC);
-        c.drawText(String.format(Locale.US, "CPU: %s · Lux: %.0f lx · Relay 0: %s",
-                cpuStr, snap.ambientLux, snap.decision.relayOn ? "ON" : "OFF"), 50f, 568f, pText);
+        // Row 3: Always offer Unbind when bound; otherwise show 2nd discovered BLE sensor or MQTT info
+        if (hasBound) {
+            boolean confirming = "".equals(pendingBindMac) && nowMs < bindConfirmUntilMonoMs;
+            drawRow(c, listRows[3], "Unbind External BLE Sensor",
+                    confirming ? "Tap again to switch back to internal SHT3x" : "Currently bound: " + snap.boundBleMac,
+                    confirming ? COL_FAULT : COL_MUTED, "ble_unbind".equals(downTarget) || confirming);
+        } else if (ble.size() >= 2) {
+            BleBthomeScanner.DiscoveredSensor s = ble.get(1);
+            boolean confirming = s.mac.equalsIgnoreCase(pendingBindMac) && nowMs < bindConfirmUntilMonoMs;
+            String title = "Shelly BLU H&T (" + s.mac + ")";
+            String detail = confirming
+                    ? "Tap again to confirm binding this sensor"
+                    : String.format(Locale.US, "%.1f °C · %.0f%% RH · Bat %d%% · %d dBm",
+                    s.temperatureC, s.humidityPct, s.batteryPct, s.rssi);
+            drawRow(c, listRows[3], title, detail, confirming ? COL_AMBER : COL_MUTED,
+                    "ble_row_1".equals(downTarget) || confirming);
+        } else {
+            drawRow(c, listRows[3], "External HA / MQTT Sensor", "Accepts hearthos/<id>/external/temperature", COL_MUTED, false);
+        }
     }
+
+    // ---- Tab 4: System (4 x 672x104 rows, 2-tap token rotation confirm) ----
 
     private void drawSystemTab(Canvas c) {
-        pFill.setColor(0xFF131823);
-        c.drawRoundRect(sysSleepRect, 20, 20, pFill);
-        pFill.setColor(snap.otaUpdateReady ? 0x38FF9F43 : 0xFF131823);
-        c.drawRoundRect(sysOtaRect, 20, 20, pFill);
-        pFill.setColor(0xFF131823);
-        c.drawRoundRect(sysWifiRect, 18, 18, pFill);
-        c.drawRoundRect(sysTokenRevealRect, 16, 16, pFill);
-        c.drawRoundRect(sysTokenRotateRect, 16, 16, pFill);
+        drawRow(c, listRows[0], "Night Sleep Mode",
+                "Enter pitch-black bedroom screen (BL=1, auto-shift)", COL_MUTED,
+                "sys_sleep".equals(downTarget));
 
+        drawRow(c, listRows[1], "Wi-Fi & Network Settings",
+                "LAN Portal: http://" + snap.localIp + ":8021", COL_MUTED,
+                "sys_wifi".equals(downTarget));
+
+        drawRow(c, listRows[2], "Signed OTA Update (Ed25519)",
+                snap.otaStatus, snap.otaUpdateReady ? COL_AMBER : COL_MUTED,
+                "sys_ota".equals(downTarget) || snap.otaUpdateReady);
+
+        long nowMs = SystemClock.elapsedRealtime();
+        boolean revealed = nowMs < tokenRevealUntilMonoMs;
+        boolean revDown = "sys_token_reveal".equals(downTarget);
+        drawCard(c, sysTokenReveal, 22f, revDown ? COL_SELECTED : COL_SURFACE,
+                revealed ? COL_AMBER : COL_BORDER, 1.5f);
         pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(24f);
-        c.drawText("Night Mode", sysSleepRect.left + 20, sysSleepRect.top + 46, pText);
-        c.drawText("Signed OTA", sysOtaRect.left + 20, sysOtaRect.top + 46, pText);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(26f);
+        pText.setColor(COL_TEXT);
+        c.drawText("LAN Bearer Token", sysTokenReveal.left + 18f, sysTokenReveal.top + 42f, pText);
+        pText.setFakeBoldText(false);
+        pText.setTextSize(revealed ? 19f : 22f);
+        pText.setColor(revealed ? COL_AMBER : COL_MUTED);
+        c.drawText(revealed ? snap.apiTokenFull : "Tap to reveal full token (60s)",
+                sysTokenReveal.left + 18f, sysTokenReveal.top + 78f, pText);
 
-        pText.setColor(0xFF8C97AC);
-        pText.setTextSize(17f);
-        c.drawText("Tap for pitch-black sleep", sysSleepRect.left + 20, sysSleepRect.top + 82, pText);
-        c.drawText(String.format(Locale.US, "Lux: %.0f lx (dim wake)", snap.ambientLux), sysSleepRect.left + 20, sysSleepRect.top + 114, pText);
-        pText.setColor(snap.otaUpdateReady ? 0xFFFFD369 : 0xFF8C97AC);
-        c.drawText(snap.otaStatus, sysOtaRect.left + 20, sysOtaRect.top + 82, pText);
-        pText.setColor(0xFF8C97AC);
-        c.drawText("DeviaVir/hearth-os (Ed25519)", sysOtaRect.left + 20, sysOtaRect.top + 114, pText);
-
+        boolean rotConfirm = nowMs < rotateConfirmUntilMonoMs;
+        boolean rotDown = "sys_token_rotate".equals(downTarget);
+        drawCard(c, sysTokenRotate, 22f,
+                rotDown ? COL_FAULT : (rotConfirm ? COL_FAULT_BG : COL_SURFACE),
+                rotConfirm ? COL_FAULT : COL_BORDER, rotConfirm ? 2.5f : 1.5f);
         pText.setTextAlign(Paint.Align.CENTER);
-        pText.setColor(0xFF7AD3FF);
-        pText.setTextSize(21f);
-        c.drawText("Open Android Wi-Fi & Network Settings", sysWifiRect.centerX(), sysWifiRect.centerY() + 7f, pText);
-
-        boolean revealed = SystemClock.elapsedRealtime() < tokenRevealUntilMonoMs;
-        pText.setColor(revealed ? 0xFFFFD369 : 0xFFF3F6FB);
-        pText.setTextSize(19f);
-        c.drawText(revealed ? "Hide Panel Bearer Token" : "Tap to Reveal Full LAN Bearer Token (60s)",
-                sysTokenRevealRect.centerX(), sysTokenRevealRect.centerY() + 7f, pText);
-        pText.setColor(0xFFFF8A80);
-        c.drawText("Rotate Token", sysTokenRotateRect.centerX(), sysTokenRotateRect.centerY() + 7f, pText);
-
-        RectF infoCard = new RectF(28, 412, 692, 594);
-        pFill.setColor(0xFF111620);
-        c.drawRoundRect(infoCard, 20, 20, pFill);
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setColor(0xFFF3F6FB);
-        pText.setTextSize(21f);
-        c.drawText("Local Web Portal:  http://" + snap.localIp + ":8021", 48f, 452f, pText);
-
-        pText.setColor(0xFFFF9F43);
-        pText.setTextSize(revealed ? 18f : 19f);
-        String tokDisplay = revealed
-                ? ("Bearer Token:  " + snap.apiTokenFull)
-                : ("Bearer Token:  " + snap.apiTokenFull.substring(0, Math.min(8, snap.apiTokenFull.length())) + "•••••••••••••••••••••••• (hidden)");
-        c.drawText(tokDisplay, 48f, 496f, pText);
-
-        pText.setColor(0xFF8C97AC);
-        pText.setTextSize(18f);
-        c.drawText("Configure Hue, BLU H&T, MQTT auth & Google Home Cast.", 48f, 536f, pText);
-        c.drawText("HearthOS v" + OtaManager.CURRENT_VERSION + " · Shelly X1 (MT6580) · 0 Cloud Sockets", 48f, 570f, pText);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(24f);
+        pText.setColor(rotDown ? COL_BG : (rotConfirm ? COL_FAULT : COL_TEXT));
+        c.drawText(rotConfirm ? "Confirm?" : "Rotate", sysTokenRotate.centerX(), sysTokenRotate.centerY() + 8f, pText);
     }
 
-    private void drawBottomTabs(Canvas c) {
-        String[] labels = {"Climate", "Lights", "Music", "Sensors", "System"};
+    private void drawRow(Canvas c, RectF r, String title, String detail, int detailColor, boolean highlight) {
+        drawCard(c, r, 22f, highlight ? COL_SELECTED : COL_SURFACE, highlight ? COL_AMBER : COL_BORDER, highlight ? 2f : 1.5f);
+        pText.setTextAlign(Paint.Align.LEFT);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(28f);
+        pText.setColor(COL_TEXT);
+        c.drawText(fitText(title, r.width() - 36f, pText), r.left + 18f, r.top + 44f, pText);
+        pText.setFakeBoldText(false);
+        pText.setTextSize(23f);
+        pText.setColor(detailColor);
+        c.drawText(fitText(detail, r.width() - 36f, pText), r.left + 18f, r.top + 82f, pText);
+    }
+
+    // ---- Permanent Bottom Navigation (5 x 124x96 px icon+label tabs) ----
+
+    private void drawBottomNav(Canvas c) {
         for (int i = 0; i < 5; i++) {
-            boolean sel = (i == activeTab);
-            pFill.setColor(sel ? 0xFF1E2636 : 0xFF111620);
-            c.drawRoundRect(tabRects[i], 16, 16, pFill);
+            RectF r = tabRects[i];
+            boolean active = (i == activeTab);
+            boolean pressed = ("tab_" + i).equals(downTarget);
+            drawCard(c, r, 22f, pressed ? COL_SELECTED : (active ? COL_SELECTED : COL_CARD),
+                    active ? COL_AMBER : COL_BORDER, active ? 2f : 1f);
+            if (active) {
+                pFill.setColor(COL_AMBER);
+                c.drawRoundRect(new RectF(r.left + 28f, r.top + 4f, r.right - 28f, r.top + 9f), 3f, 3f, pFill);
+            }
+            int fg = active ? COL_AMBER : COL_MUTED;
+            float cx = r.centerX();
+            float iy = r.top + 38f;
+            if (i == 0) drawThermoIcon(c, cx, iy, 16f, fg);
+            else if (i == 1) drawBulbIcon(c, cx, iy, 16f, fg);
+            else if (i == 2) drawMusicIcon(c, cx, iy, 16f, fg);
+            else if (i == 3) drawSensorIcon(c, cx, iy, 16f, fg);
+            else drawGearIcon(c, cx, iy, 15f, fg);
+
             pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(sel ? 0xFFF3F6FB : 0xFF7C879C);
+            pText.setFakeBoldText(active);
             pText.setTextSize(20f);
-            c.drawText(labels[i], tabRects[i].centerX(), tabRects[i].centerY() + 7f, pText);
+            pText.setColor(fg);
+            c.drawText(tabLabels[i], cx, r.bottom - 14f, pText);
         }
     }
 
-    private double angleToTargetC(float x, float y) {
-        double deg = Math.toDegrees(Math.atan2(y - dialRect.centerY(), x - dialRect.centerX()));
-        if (deg < 0) deg += 360.0;
-        double rel = deg - 140.0;
-        if (rel < 0) rel += 360.0;
-        if (rel > 260.0) rel = (rel < 310.0) ? 260.0 : 0.0;
-        double raw = 10.0 + (rel / 260.0) * 20.0;
-        return Math.round(raw * 2.0) / 2.0;
-    }
+    // ---- Strict Touch Handling (ACTION_DOWN -> ACTION_UP matching + drag threshold + hold repeat) ----
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        float x = ev.getX() * (720f / Math.max(1, getWidth()));
-        float y = ev.getY() * (720f / Math.max(1, getHeight()));
-        int action = ev.getAction();
+        int action = ev.getActionMasked();
 
         if (snap.nightSleep) {
-            if (action == MotionEvent.ACTION_UP) actions.onWake();
+            cancelAllGestures();
+            if (action == MotionEvent.ACTION_DOWN) {
+                actions.onWake();
+            }
             return true;
         }
         actions.onUserInteraction();
 
-        if (action == MotionEvent.ACTION_CANCEL) {
-            // Discard local previews cleanly on cancelled gestures (zero phantom thermostat changes!)
-            draggingDial = false;
-            draggingLightId = null;
-            draggingVolume = false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            cancelAllGestures();
+            activePointerId = ev.getPointerId(0);
+            float x = ev.getX(0) * (720f / Math.max(1, getWidth()));
+            float y = ev.getY(0) * (720f / Math.max(1, getHeight()));
+            downX = x;
+            downY = y;
+            downTarget = hitTest(x, y);
+
+            if ("climate_minus".equals(downTarget)) {
+                holdDeltaC = -0.5;
+                postDelayed(holdRepeatTask, HOLD_INITIAL_DELAY_MS);
+            } else if ("climate_plus".equals(downTarget)) {
+                holdDeltaC = +0.5;
+                postDelayed(holdRepeatTask, HOLD_INITIAL_DELAY_MS);
+            } else if (downTarget != null && downTarget.startsWith("light_dim_")) {
+                int slot = Integer.parseInt(downTarget.substring("light_dim_".length()));
+                int idx = lightPage * 4 + slot;
+                if (idx < snap.hueLights.size()) {
+                    HueBridgeClient.LightState l = snap.hueLights.get(idx);
+                    draggingLightId = l.id;
+                    draggingLightPct = l.brightness;
+                    draggingLightRect = lightDimRects[slot];
+                }
+            } else if ("cast_vol".equals(downTarget) && snap.mediaSnap.connected) {
+                draggingVolume = true;
+                pendingVolume = snap.mediaSnap.volumeLevel;
+            }
             invalidate();
             return true;
         }
 
-        if (action == MotionEvent.ACTION_DOWN) {
-            downX = x;
-            downY = y;
-            draggingDial = false;
-            draggingLightId = null;
-            draggingVolume = false;
-            if (activeTab == 0) {
-                float dx = x - dialRect.centerX();
-                float dy = y - dialRect.centerY();
-                float dist = (float) Math.hypot(dx, dy);
-                if (dist >= 120f && dist <= 210f && y < 385f) {
-                    draggingDial = true;
-                    dialPreviewTargetC = angleToTargetC(x, y);
-                    invalidate();
-                    return true;
-                }
-            } else if (activeTab == 1 && snap.huePaired && !snap.hueLights.isEmpty()) {
-                int pages = Math.max(1, (snap.hueLights.size() + 3) / 4);
-                int startIdx = (lightPage % pages) * 4;
-                for (int i = 0; i < 4 && (startIdx + i) < snap.hueLights.size(); i++) {
-                    RectF r = hueTileRects[i];
-                    if (r.contains(x, y) && y >= r.bottom - 52) {
-                        HueBridgeClient.LightState l = snap.hueLights.get(startIdx + i);
-                        draggingLightId = l.id;
-                        draggingLightPct = Math.max(5f, Math.min(100f, ((x - (r.left + 18)) / (r.width() - 36)) * 100f));
-                        invalidate();
-                        return true;
-                    }
-                }
-            } else if (activeTab == 2 && castVolBarRect.contains(x, y)) {
-                draggingVolume = true;
-                pendingVolume = Math.max(0.0f, Math.min(1.0f, (x - castVolBarRect.left) / castVolBarRect.width()));
-                invalidate();
-                return true;
-            }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            cancelAllGestures();
+            invalidate();
             return true;
+        }
+
+        // Ignore secondary pointers so multitouch cannot hijack an active drag or hold
+        int pIdx = activePointerId == MotionEvent.INVALID_POINTER_ID ? -1 : ev.findPointerIndex(activePointerId);
+        if (pIdx < 0) return true;
+        float x = ev.getX(pIdx) * (720f / Math.max(1, getWidth()));
+        float y = ev.getY(pIdx) * (720f / Math.max(1, getHeight()));
+
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            int upId = ev.getPointerId(ev.getActionIndex());
+            if (upId != activePointerId) return true;
+            action = MotionEvent.ACTION_UP; // Active pointer lifted while secondary finger remained
         }
 
         if (action == MotionEvent.ACTION_MOVE) {
-            if (draggingDial) {
-                double next = angleToTargetC(x, y);
-                if (next != dialPreviewTargetC) {
-                    dialPreviewTargetC = next;
+            if (holdDeltaC != 0.0 && !isInsideTarget(downTarget, x, y)) {
+                cancelHoldRepeat();
+            }
+            if (draggingLightId != null && draggingLightRect != null) {
+                if (!lightDragActivated && Math.abs(x - downX) >= DRAG_THRESHOLD_PX) {
+                    lightDragActivated = true;
+                }
+                if (lightDragActivated) {
+                    float pct = Math.max(1f, Math.min(100f,
+                            ((x - (draggingLightRect.left + 14f)) / Math.max(1f, draggingLightRect.width() - 28f)) * 100f));
+                    draggingLightPct = pct;
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastDragDispatchMs >= 150L) {
+                        lastDragDispatchMs = now;
+                        actions.onDimHueLight(draggingLightId, pct);
+                    }
                     invalidate();
                 }
-                return true;
+            } else if (draggingVolume) {
+                if (!volumeDragActivated && Math.abs(x - downX) >= DRAG_THRESHOLD_PX) {
+                    volumeDragActivated = true;
+                }
+                if (volumeDragActivated) {
+                    float v = Math.max(0f, Math.min(1f,
+                            (x - (castVolBar.left + 20f)) / Math.max(1f, castVolBar.width() - 40f)));
+                    pendingVolume = v;
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastDragDispatchMs >= 150L) {
+                        lastDragDispatchMs = now;
+                        actions.onCastVolume(v);
+                    }
+                    invalidate();
+                }
             }
-            if (draggingLightId != null) {
-                int pages = Math.max(1, (snap.hueLights.size() + 3) / 4);
-                int startIdx = (lightPage % pages) * 4;
-                for (int i = 0; i < 4 && (startIdx + i) < snap.hueLights.size(); i++) {
-                    if (snap.hueLights.get(startIdx + i).id.equals(draggingLightId)) {
-                        RectF r = hueTileRects[i];
-                        draggingLightPct = Math.max(5f, Math.min(100f, ((x - (r.left + 18)) / (r.width() - 36)) * 100f));
-                        invalidate();
-                        long now = SystemClock.elapsedRealtime();
-                        if (now - lastDragDispatchMs > 150) {
-                            lastDragDispatchMs = now;
-                            actions.onDimHueLight(draggingLightId, draggingLightPct);
-                        }
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_UP) {
+            boolean wasHold = holdFired;
+            String finishedLight = lightDragActivated ? draggingLightId : null;
+            float finishedPct = draggingLightPct;
+            boolean finishedVol = draggingVolume && volumeDragActivated;
+            float finishedVolVal = pendingVolume;
+            String startTarget = downTarget;
+            cancelAllGestures();
+
+            if (finishedLight != null) {
+                actions.onDimHueLight(finishedLight, finishedPct);
+            } else if (finishedVol) {
+                actions.onCastVolume(finishedVolVal);
+            } else if (startTarget != null && !wasHold && startTarget.equals(hitTest(x, y))) {
+                dispatchClick(startTarget);
+            }
+            invalidate();
+            return true;
+        }
+        return super.onTouchEvent(ev);
+    }
+
+    private void cancelAllGestures() {
+        cancelHoldRepeat();
+        activePointerId = MotionEvent.INVALID_POINTER_ID;
+        downTarget = null;
+        draggingLightId = null;
+        lightDragActivated = false;
+        draggingLightRect = null;
+        draggingVolume = false;
+        volumeDragActivated = false;
+    }
+
+    private void cancelHoldRepeat() {
+        removeCallbacks(holdRepeatTask);
+        holdFired = false;
+        holdDeltaC = 0.0;
+    }
+
+    private String hitTest(float x, float y) {
+        // Bottom nav
+        for (int i = 0; i < 5; i++) {
+            if (tabRects[i].contains(x, y)) return "tab_" + i;
+        }
+        // Persistent room lights button
+        if (hdrRoomLights.contains(x, y)) return "hdr_lights";
+
+        if (activeTab == 0) {
+            if (hdrRoomMode.contains(x, y)) return "hdr_mode";
+            CastClient.MediaSnapshot ms = snap.mediaSnap;
+            boolean castActive = ms.connected && ("PLAYING".equals(ms.playerState) || "PAUSED".equals(ms.playerState));
+            if (castActive) {
+                if (hdrQuick1.contains(x, y)) return "hdr_cast_pp";
+                if (hdrQuick2.contains(x, y)) return "hdr_cast_next";
+            } else if (hdrQuick1.contains(x, y)) {
+                return "hdr_sleep";
+            }
+            if (btnMinus.contains(x, y)) return "climate_minus";
+            if (btnPlus.contains(x, y)) return "climate_plus";
+            for (int i = 0; i < 4; i++) {
+                if (presetRects[i].contains(x, y)) return "preset_" + i;
+            }
+        } else if (activeTab == 1) {
+            if (hdrHueGroup.contains(x, y)) return "hdr_hue_group";
+            if (hdrHueTemp.contains(x, y)) return "hdr_hue_temp";
+            if (!snap.huePaired) {
+                if (huePairBtn.contains(x, y)) return "hue_pair";
+                return null;
+            }
+            for (int i = 0; i < 4; i++) {
+                if (lightPowerRects[i].contains(x, y)) return "light_pwr_" + i;
+                if (lightDimRects[i].contains(x, y)) return "light_dim_" + i;
+            }
+            int pageCount = Math.max(1, (snap.hueLights.size() + 3) / 4);
+            int sceneSlots = pageCount > 1 ? 3 : 4;
+            for (int i = 0; i < sceneSlots; i++) {
+                if (sceneRects[i].contains(x, y)) return "scene_" + i;
+            }
+            if (pageCount > 1 && sceneRects[3].contains(x, y)) return "hue_page";
+        } else if (activeTab == 2) {
+            if (hdrCastSpeaker.contains(x, y)) return "hdr_cast_spk";
+            if (btnCastPrev.contains(x, y)) return "cast_prev";
+            if (btnCastPlay.contains(x, y)) return "cast_play";
+            if (btnCastNext.contains(x, y)) return "cast_next";
+            if (btnCastStop.contains(x, y)) return "cast_stop";
+            if (castVolBar.contains(x, y)) return "cast_vol";
+            if (btnCastMute.contains(x, y)) return "cast_mute";
+            for (int i = 0; i < 3; i++) {
+                if (castPresetRects[i].contains(x, y)) return "cast_preset_" + i;
+            }
+        } else if (activeTab == 3) {
+            if (listRows[2].contains(x, y) && !snap.bleSensors.isEmpty()) return "ble_row_0";
+            if (listRows[3].contains(x, y)) {
+                if (!snap.boundBleMac.isEmpty()) return "ble_unbind";
+                if (snap.bleSensors.size() >= 2) return "ble_row_1";
+            }
+        } else if (activeTab == 4) {
+            if (listRows[0].contains(x, y)) return "sys_sleep";
+            if (listRows[1].contains(x, y)) return "sys_wifi";
+            if (listRows[2].contains(x, y)) return "sys_ota";
+            if (sysTokenReveal.contains(x, y)) return "sys_token_reveal";
+            if (sysTokenRotate.contains(x, y)) return "sys_token_rotate";
+        }
+        return null;
+    }
+
+    private boolean isInsideTarget(String target, float x, float y) {
+        return target != null && target.equals(hitTest(x, y));
+    }
+
+    private void dispatchClick(String id) {
+        if (id.startsWith("tab_")) {
+            activeTab = Integer.parseInt(id.substring(4));
+            return;
+        }
+        if ("hdr_lights".equals(id)) {
+            if (snap.huePaired) actions.onQuickToggleRoomLights();
+            else activeTab = 1;
+        } else if ("hdr_mode".equals(id)) {
+            actions.onCycleMode();
+        } else if ("hdr_sleep".equals(id) || "sys_sleep".equals(id)) {
+            actions.onToggleSleep();
+        } else if ("hdr_cast_pp".equals(id) || "cast_play".equals(id)) {
+            actions.onCastPlayPause();
+        } else if ("hdr_cast_next".equals(id) || "cast_next".equals(id)) {
+            actions.onCastNext();
+        } else if ("climate_minus".equals(id)) {
+            actions.onDeltaTarget(-0.5);
+        } else if ("climate_plus".equals(id)) {
+            actions.onDeltaTarget(+0.5);
+        } else if (id.startsWith("preset_")) {
+            int idx = Integer.parseInt(id.substring(7));
+            actions.onSelectPreset(presetNames[idx]);
+        } else if ("hue_pair".equals(id)) {
+            actions.onPairDiscoveredHue();
+        } else if ("hdr_hue_group".equals(id)) {
+            if (snap.hueGroups.size() > 1) {
+                // Switch selected room cleanly WITHOUT accidentally toggling another room's lights!
+                hueGroupIdx = (hueGroupIdx + 1) % snap.hueGroups.size();
+            } else if (snap.hueGroups.size() == 1) {
+                HueBridgeClient.GroupState g = snap.hueGroups.get(0);
+                actions.onToggleHueGroup(g.groupId, !g.on);
+            }
+        } else if ("hdr_hue_temp".equals(id)) {
+            colorTempIdx = (colorTempIdx + 1) % colorTempMireks.length;
+            HueBridgeClient.GroupState pg = resolvePrimaryGroup();
+            // Bedroom safety: only change color temp if lights are currently ON (never blast OFF room!)
+            if (pg != null && pg.on) {
+                actions.onSetHueColorTemp(colorTempMireks[colorTempIdx]);
+            }
+        } else if (id.startsWith("light_pwr_")) {
+            int slot = Integer.parseInt(id.substring(10));
+            int idx = lightPage * 4 + slot;
+            if (idx < snap.hueLights.size()) {
+                HueBridgeClient.LightState l = snap.hueLights.get(idx);
+                actions.onToggleHueLight(l.id, !l.on);
+            }
+        } else if (id.startsWith("scene_")) {
+            int idx = Integer.parseInt(id.substring(6));
+            if (idx < snap.hueScenes.size()) actions.onRecallHueScene(snap.hueScenes.get(idx).id);
+        } else if ("hue_page".equals(id)) {
+            int pageCount = Math.max(1, (snap.hueLights.size() + 3) / 4);
+            lightPage = (lightPage + 1) % pageCount;
+        } else if ("hdr_cast_spk".equals(id)) {
+            List<CastClient.SpeakerInfo> spks = snap.castSpeakers;
+            if (!spks.isEmpty()) {
+                int cur = -1;
+                for (int i = 0; i < spks.size(); i++) {
+                    if (spks.get(i).host.equals(snap.mediaSnap.host) && spks.get(i).port == snap.mediaSnap.port) {
+                        cur = i;
                         break;
                     }
                 }
-                return true;
+                actions.onSelectCastSpeaker(spks.get((cur + 1) % spks.size()));
             }
-            if (draggingVolume) {
-                pendingVolume = Math.max(0.0f, Math.min(1.0f, (x - castVolBarRect.left) / castVolBarRect.width()));
-                invalidate();
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastDragDispatchMs > 150) {
-                    lastDragDispatchMs = now;
-                    actions.onCastVolume(pendingVolume);
-                }
-                return true;
-            }
-            return true;
-        }
-
-        if (action != MotionEvent.ACTION_UP) return true;
-
-        if (draggingDial) {
-            draggingDial = false;
-            actions.onSetTarget(dialPreviewTargetC);
-            invalidate();
-            return true;
-        }
-        if (draggingLightId != null) {
-            String lid = draggingLightId;
-            float pct = draggingLightPct;
-            draggingLightId = null;
-            actions.onDimHueLight(lid, pct);
-            invalidate();
-            return true;
-        }
-        if (draggingVolume) {
-            draggingVolume = false;
-            pendingVolume = Math.max(0.0f, Math.min(1.0f, (x - castVolBarRect.left) / castVolBarRect.width()));
-            actions.onCastVolume(pendingVolume);
-            invalidate();
-            return true;
-        }
-
-        // M8: Require DOWN and UP inside sensitive controls to prevent accidental slide activation
-        if (modePillRect.contains(x, y) && modePillRect.contains(downX, downY)) { actions.onCycleMode(); return true; }
-        if (quickLightRect.contains(x, y) && quickLightRect.contains(downX, downY)) { actions.onQuickToggleRoomLights(); return true; }
-
-        for (int i = 0; i < 5; i++) {
-            if (tabRects[i].contains(x, y)) {
-                if (activeTab == 4 && i != 4) tokenRevealUntilMonoMs = 0L; // L6: hide token when leaving System tab
-                activeTab = i;
-                invalidate();
-                return true;
-            }
-        }
-
-        if (activeTab == 0) {
-            if (btnMinus.contains(x, y)) actions.onDeltaTarget(-0.5);
-            else if (btnPlus.contains(x, y)) actions.onDeltaTarget(+0.5);
-            else {
-                for (int i = 0; i < 4; i++) {
-                    if (presetRects[i].contains(x, y)) actions.onSelectPreset(presetNames[i]);
-                }
-            }
-        } else if (activeTab == 1) {
-            if (!snap.huePaired) {
-                if (huePairBtnRect.contains(x, y)) actions.onPairDiscoveredHue();
-                return true;
-            }
-            if (snap.hueLights.size() > 4 && hueNextPageRect.contains(x, y)) {
-                lightPage++;
-                invalidate();
-                return true;
-            }
-            for (int i = 0; i < Math.min(3, snap.hueGroups.size()); i++) {
-                if (hueGroupRects[i].contains(x, y)) {
-                    HueBridgeClient.GroupState g = snap.hueGroups.get(i);
-                    actions.onToggleHueGroup(g.groupId, !g.on);
-                    return true;
-                }
-            }
-            int pages = Math.max(1, (snap.hueLights.size() + 3) / 4);
-            int startIdx = (lightPage % pages) * 4;
-            for (int i = 0; i < 4 && (startIdx + i) < snap.hueLights.size(); i++) {
-                if (hueTileRects[i].contains(x, y)) {
-                    HueBridgeClient.LightState l = snap.hueLights.get(startIdx + i);
-                    actions.onToggleHueLight(l.id, !l.on);
-                    return true;
-                }
-            }
-            for (int i = 0; i < 4; i++) {
-                if (colorTempRects[i].contains(x, y)) {
-                    actions.onSetHueColorTemp(colorTempMireks[i]);
-                    return true;
-                }
-            }
-            for (int i = 0; i < Math.min(4, snap.hueScenes.size()); i++) {
-                if (hueSceneRects[i].contains(x, y)) {
-                    actions.onRecallHueScene(snap.hueScenes.get(i).id);
-                    return true;
-                }
-            }
-        } else if (activeTab == 2) {
-            if (snap.castSpeakers.size() > 3 && castNextPageRect.contains(x, y)) {
-                speakerPage++;
-                invalidate();
-                return true;
-            }
-            int pages = Math.max(1, (snap.castSpeakers.size() + 2) / 3);
-            int startIdx = (speakerPage % pages) * 3;
-            for (int i = 0; i < 3 && (startIdx + i) < snap.castSpeakers.size(); i++) {
-                if (castSpeakerRects[i].contains(x, y)) {
-                    actions.onSelectCastSpeaker(snap.castSpeakers.get(startIdx + i));
-                    return true;
-                }
-            }
-            if (castPrevRect.contains(x, y)) { actions.onCastPrev(); return true; }
-            if (castPlayRect.contains(x, y)) { actions.onCastPlayPause(); return true; }
-            if (castNextRect.contains(x, y)) { actions.onCastNext(); return true; }
-            if (castStopRect.contains(x, y)) { actions.onCastStop(); return true; }
-            if (castMuteRect.contains(x, y)) { actions.onCastToggleMute(); return true; }
+        } else if ("cast_prev".equals(id)) {
+            actions.onCastPrev();
+        } else if ("cast_stop".equals(id)) {
+            actions.onCastStop();
+        } else if ("cast_mute".equals(id)) {
+            actions.onCastToggleMute();
+        } else if (id.startsWith("cast_preset_")) {
+            int idx = Integer.parseInt(id.substring(12));
             String[] presets = parsePresets(snap.castPresets);
-            for (int i = 0; i < 3; i++) {
-                if (castPresetRects[i].contains(x, y)) {
-                    actions.onCastPreset(presets[i]);
-                    return true;
-                }
-            }
-        } else if (activeTab == 3) {
-            for (int i = 0; i < Math.min(3, snap.bleSensors.size()); i++) {
-                if (bleSensorRects[i].contains(x, y)) {
-                    String mac = snap.bleSensors.get(i).mac;
-                    actions.onBindBleSensor(mac.equalsIgnoreCase(snap.boundBleMac) ? "" : mac);
-                    return true;
-                }
-            }
-        } else if (activeTab == 4) {
-            if (sysSleepRect.contains(x, y) && sysSleepRect.contains(downX, downY)) actions.onToggleSleep();
-            else if (sysOtaRect.contains(x, y) && sysOtaRect.contains(downX, downY)) actions.onOtaButtonTap();
-            else if (sysWifiRect.contains(x, y) && sysWifiRect.contains(downX, downY)) actions.onOpenWifiSettings();
-            else if (sysTokenRevealRect.contains(x, y) && sysTokenRevealRect.contains(downX, downY)) {
+            if (idx < presets.length && !presets[idx].isEmpty()) actions.onCastPreset(presets[idx]);
+        } else if (id.startsWith("ble_row_")) {
+            int idx = Integer.parseInt(id.substring(8));
+            if (idx < snap.bleSensors.size()) {
+                String mac = snap.bleSensors.get(idx).mac;
                 long now = SystemClock.elapsedRealtime();
-                tokenRevealUntilMonoMs = (now < tokenRevealUntilMonoMs) ? 0L : (now + 60_000L);
-                invalidate();
-            } else if (sysTokenRotateRect.contains(x, y) && sysTokenRotateRect.contains(downX, downY)) {
+                if (mac.equalsIgnoreCase(pendingBindMac) && now < bindConfirmUntilMonoMs) {
+                    pendingBindMac = null;
+                    bindConfirmUntilMonoMs = 0L;
+                    actions.onBindBleSensor(mac);
+                } else {
+                    pendingBindMac = mac;
+                    bindConfirmUntilMonoMs = now + CONFIRM_WINDOW_MS;
+                }
+            }
+        } else if ("ble_unbind".equals(id)) {
+            long now = SystemClock.elapsedRealtime();
+            if ("".equals(pendingBindMac) && now < bindConfirmUntilMonoMs) {
+                pendingBindMac = null;
+                bindConfirmUntilMonoMs = 0L;
+                actions.onBindBleSensor("");
+            } else {
+                pendingBindMac = "";
+                bindConfirmUntilMonoMs = now + CONFIRM_WINDOW_MS;
+            }
+        } else if ("sys_wifi".equals(id)) {
+            actions.onOpenWifiSettings();
+        } else if ("sys_ota".equals(id)) {
+            actions.onOtaButtonTap();
+        } else if ("sys_token_reveal".equals(id)) {
+            tokenRevealUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L;
+        } else if ("sys_token_rotate".equals(id)) {
+            long now = SystemClock.elapsedRealtime();
+            if (now < rotateConfirmUntilMonoMs) {
+                rotateConfirmUntilMonoMs = 0L;
+                tokenRevealUntilMonoMs = now + 60_000L;
                 actions.onRotateApiToken();
-                tokenRevealUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L;
-                invalidate();
+            } else {
+                rotateConfirmUntilMonoMs = now + CONFIRM_WINDOW_MS;
             }
         }
-        return true;
+    }
+
+    // ---- Helpers & Crisp Vector Icons (Zero external font/glyph dependencies) ----
+
+    private boolean hasVisibleFault() {
+        String st = snap.decision.state;
+        return snap.configCorrupt || snap.actuatorFault || snap.decision.overtempLatched
+                || "sensor_fault".equals(st) || "failsafe".equals(st) || "max_runtime_pause".equals(st);
+    }
+
+    private String humanFaultOrState() {
+        if (snap.configCorrupt) return "CONFIG FAULT · HEATING OFF";
+        if (snap.actuatorFault) return "RELAY FAULT · CHECK ACTUATOR";
+        if (snap.decision.overtempLatched) return "OVERHEAT CUTOFF · LOCKED OFF";
+        String s = snap.decision.state;
+        if ("heating".equals(s)) return "Heating";
+        if ("cooling".equals(s)) return "Cooling";
+        if ("idle".equals(s)) return "Idle";
+        if ("off".equals(s)) return "Off";
+        if ("frost_protect".equals(s)) return "Frost Protection";
+        if ("max_runtime_pause".equals(s)) return "4h Safety Cooldown";
+        if ("failsafe".equals(s)) return "Sensor Lost · 25% Failsafe";
+        if ("sensor_fault".equals(s)) return "Sensor Fault · Heating Off";
+        if ("initializing".equals(s)) return "Reading Sensors...";
+        return s;
+    }
+
+    private static String humanSensorName(String src) {
+        if (ThermostatEngine.SRC_BLE.equals(src)) return "Shelly BLU H&T";
+        if (ThermostatEngine.SRC_SHT3X.equals(src)) return "Internal SHT3x";
+        if (ThermostatEngine.SRC_MQTT.equals(src)) return "Home Assistant MQTT";
+        if (ThermostatEngine.SRC_HTTP.equals(src)) return "External HTTP";
+        return "None";
+    }
+
+    private HueBridgeClient.GroupState resolvePrimaryGroup() {
+        List<HueBridgeClient.GroupState> groups = snap.hueGroups;
+        if (groups.isEmpty()) return null;
+        if (snap.huePrimaryGroupId != null && !snap.huePrimaryGroupId.isEmpty()) {
+            for (HueBridgeClient.GroupState g : groups) {
+                if (snap.huePrimaryGroupId.equals(g.groupId)) return g;
+            }
+        }
+        return groups.get(0);
+    }
+
+    private static String[] parsePresets(String csv) {
+        if (csv == null || csv.trim().isEmpty()) return new String[0];
+        String[] raw = csv.split(",");
+        String[] out = new String[Math.min(3, raw.length)];
+        for (int i = 0; i < out.length; i++) out[i] = raw[i].trim();
+        return out;
+    }
+
+    private void drawCard(Canvas c, RectF r, float rad, int fillCol, int borderCol, float borderW) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(fillCol);
+        c.drawRoundRect(r, rad, rad, pFill);
+        if (borderW > 0f) {
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(borderW);
+            pStroke.setColor(borderCol);
+            c.drawRoundRect(r, rad, rad, pStroke);
+        }
+    }
+
+    private static String fitText(String s, float maxW, Paint p) {
+        if (s == null) return "";
+        if (p.measureText(s) <= maxW) return s;
+        int lo = 0, hi = s.length();
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (p.measureText(s.substring(0, mid) + "…") <= maxW) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo <= 0 ? "…" : (s.substring(0, lo) + "…");
+    }
+
+    private void drawThermoIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(3f);
+        pStroke.setColor(col);
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawRoundRect(new RectF(cx - 4f, cy - r, cx + 4f, cy + r * 0.35f), 4f, 4f, pStroke);
+        c.drawCircle(cx, cy + r * 0.55f, 6.5f, pFill);
+    }
+
+    private void drawBulbIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(3f);
+        pStroke.setColor(col);
+        c.drawCircle(cx, cy - r * 0.15f, r * 0.58f, pStroke);
+        c.drawLine(cx - 5f, cy + r * 0.65f, cx + 5f, cy + r * 0.65f, pStroke);
+        c.drawLine(cx - 3.5f, cy + r * 0.92f, cx + 3.5f, cy + r * 0.92f, pStroke);
+    }
+
+    private void drawMusicIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(3f);
+        pStroke.setColor(col);
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawCircle(cx - r * 0.45f, cy + r * 0.55f, 4.8f, pFill);
+        c.drawCircle(cx + r * 0.45f, cy + r * 0.40f, 4.8f, pFill);
+        c.drawLine(cx - r * 0.45f + 4f, cy + r * 0.50f, cx - r * 0.45f + 4f, cy - r * 0.65f, pStroke);
+        c.drawLine(cx + r * 0.45f + 4f, cy + r * 0.35f, cx + r * 0.45f + 4f, cy - r * 0.80f, pStroke);
+        c.drawLine(cx - r * 0.45f + 4f, cy - r * 0.65f, cx + r * 0.45f + 4f, cy - r * 0.80f, pStroke);
+    }
+
+    private void drawSensorIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(2.8f);
+        pStroke.setColor(col);
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawCircle(cx, cy + 2f, 3.5f, pFill);
+        c.drawArc(new RectF(cx - r * 0.55f, cy - r * 0.55f + 2f, cx + r * 0.55f, cy + r * 0.55f + 2f), -145f, 110f, false, pStroke);
+        c.drawArc(new RectF(cx - r, cy - r + 2f, cx + r, cy + r + 2f), -145f, 110f, false, pStroke);
+    }
+
+    private void drawGearIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(3f);
+        pStroke.setColor(col);
+        c.drawCircle(cx, cy, r * 0.55f, pStroke);
+        for (int i = 0; i < 6; i++) {
+            double a = i * Math.PI / 3.0;
+            c.drawLine(cx + (float) Math.cos(a) * r * 0.62f, cy + (float) Math.sin(a) * r * 0.62f,
+                    cx + (float) Math.cos(a) * r, cy + (float) Math.sin(a) * r, pStroke);
+        }
+    }
+
+    private void drawMoonIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(3.2f);
+        pStroke.setColor(col);
+        c.drawArc(new RectF(cx - r * 0.7f, cy - r * 0.7f, cx + r * 0.7f, cy + r * 0.7f), 35f, 250f, false, pStroke);
+    }
+
+    private void drawPlayIcon(Canvas c, float cx, float cy, float r, int col) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        tmpPath.reset();
+        tmpPath.moveTo(cx - r * 0.55f, cy - r * 0.78f);
+        tmpPath.lineTo(cx + r * 0.80f, cy);
+        tmpPath.lineTo(cx - r * 0.55f, cy + r * 0.78f);
+        tmpPath.close();
+        c.drawPath(tmpPath, pFill);
+    }
+
+    private void drawPauseIcon(Canvas c, float cx, float cy, float r, int col) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawRoundRect(new RectF(cx - r * 0.62f, cy - r * 0.75f, cx - r * 0.16f, cy + r * 0.75f), 3f, 3f, pFill);
+        c.drawRoundRect(new RectF(cx + r * 0.16f, cy - r * 0.75f, cx + r * 0.62f, cy + r * 0.75f), 3f, 3f, pFill);
+    }
+
+    private void drawNextIcon(Canvas c, float cx, float cy, float r, int col) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        tmpPath.reset();
+        tmpPath.moveTo(cx - r * 0.75f, cy - r * 0.65f);
+        tmpPath.lineTo(cx + r * 0.35f, cy);
+        tmpPath.lineTo(cx - r * 0.75f, cy + r * 0.65f);
+        tmpPath.close();
+        c.drawPath(tmpPath, pFill);
+        c.drawRoundRect(new RectF(cx + r * 0.42f, cy - r * 0.65f, cx + r * 0.75f, cy + r * 0.65f), 2f, 2f, pFill);
+    }
+
+    private void drawPrevIcon(Canvas c, float cx, float cy, float r, int col) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawRoundRect(new RectF(cx - r * 0.75f, cy - r * 0.65f, cx - r * 0.42f, cy + r * 0.65f), 2f, 2f, pFill);
+        tmpPath.reset();
+        tmpPath.moveTo(cx + r * 0.75f, cy - r * 0.65f);
+        tmpPath.lineTo(cx - r * 0.35f, cy);
+        tmpPath.lineTo(cx + r * 0.75f, cy + r * 0.65f);
+        tmpPath.close();
+        c.drawPath(tmpPath, pFill);
+    }
+
+    private void drawStopIcon(Canvas c, float cx, float cy, float r, int col) {
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(col);
+        c.drawRoundRect(new RectF(cx - r * 0.65f, cy - r * 0.65f, cx + r * 0.65f, cy + r * 0.65f), 3f, 3f, pFill);
     }
 }

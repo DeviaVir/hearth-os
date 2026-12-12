@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 400);
-        check("0.4.0".equals(vm.version) && vm.versionCode == 400, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 500);
+        check("0.5.0".equals(vm.version) && vm.versionCode == 500, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 401); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 501); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.4.0", "9.9.9"), pubKeyHex, 400); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.0", "9.9.9"), pubKeyHex, 500); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)

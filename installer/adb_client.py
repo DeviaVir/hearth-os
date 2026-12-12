@@ -267,7 +267,8 @@ class AdbClient:
 
     def su_shell(self, command: str, timeout: Optional[float] = None) -> Tuple[int, str]:
         escaped = command.replace("'", "'\"'\"'")
-        return self.shell(f"su -c '{escaped}'", timeout=timeout)
+        # Android 7.0 AOSP /system/xbin/su requires "su 0 sh -c ..." (rejects "su -c" with invalid uid/gid '-c')
+        return self.shell(f"su 0 sh -c '{escaped}'", timeout=timeout)
 
     def push_bytes(self, data: bytes, remote_path: str, mode: int = 0o644) -> None:
         """Push binary bytes to remote_path via native ADB sync: SEND respecting peer_maxdata."""

@@ -192,7 +192,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile double lastShtRaw = Double.NaN;
     private volatile double lastShtComp = Double.NaN;
     private volatile double lastHumidity = Double.NaN;
-    private volatile float lastLux = 100.0f;
+    private volatile float lastLux = Float.NaN;
     private volatile double lastCpuC = Double.NaN;
     private volatile String cachedLocalIp = "127.0.0.1";
     private volatile boolean sleeping = false;
@@ -719,7 +719,9 @@ public final class ThermostatService extends Service implements SensorEventListe
     public void wakeFromSleep() {
         sleeping = false;
         lastInteractionMonoMs = SystemClock.elapsedRealtime();
-        hal.setBacklight(lastLux <= cfg.nightLuxThreshold ? cfg.nightWakeBrightness : cfg.activeBrightness);
+        // Bedroom safety: if so6212d lux hasn't emitted yet (NaN), default conservatively to dim nightWakeBrightness!
+        boolean dimWake = Float.isNaN(lastLux) || lastLux <= cfg.nightLuxThreshold;
+        hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
         publishUiSnapshot();
     }
 
@@ -1179,7 +1181,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("sht3x_raw_c", Double.isNaN(lastShtRaw) ? JSONObject.NULL : lastShtRaw);
                     j.put("sht3x_comp_c", Double.isNaN(lastShtComp) ? JSONObject.NULL : lastShtComp);
                     j.put("humidity_pct", Double.isNaN(lastHumidity) ? JSONObject.NULL : lastHumidity);
-                    j.put("lux", lastLux);
+                    j.put("lux", Float.isNaN(lastLux) ? JSONObject.NULL : lastLux);
                     j.put("cpu_temp_c", Double.isNaN(lastCpuC) ? JSONObject.NULL : lastCpuC);
                     j.put("night_sleep", sleeping);
                     j.put("hue_bridge_ip", cfg.hueBridgeIp);

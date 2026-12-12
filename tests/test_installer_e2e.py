@@ -29,7 +29,7 @@ class MockAdbDevice:
         truncate_recv: bool = False,
         require_pubkey_enroll: bool = False,
         app_ready: bool = True,
-        expected_version: str = "0.4.0",
+        expected_version: str = "0.5.0",
         no_sha256sum: bool = False,
         fail_config_probe: bool = False,
         fail_config_copy: bool = False,
@@ -85,19 +85,21 @@ class MockAdbDevice:
         inner = cmd
         if "; echo " + marker in inner:
             inner = inner.split("; echo " + marker)[0]
-        if inner.startswith("su -c '") and inner.endswith("'"):
-            inner = inner[7:-1]
+        if inner.startswith("su -c '"):
+            return f"su: invalid uid/gid '-c'\n{marker}1\n"
+        if inner.startswith("su 0 sh -c '") and inner.endswith("'"):
+            inner = inner[12:-1]
 
         rc = 0
         out = ""
         if inner == "id":
-            out = "uid=0(root) gid=0(root)\n"
+            out = "uid=0(root) gid=0(root) context=u:r:su:s0\n"
         elif inner.startswith("getprop "):
             prop = inner.split()[1]
             props = {
-                "ro.product.device": "k400_mt6580_32_n",
-                "ro.serialno": "TESTSERIAL001",
-                "ro.build.fingerprint": "alps/full_k400_mt6580_32_n/k400_mt6580_32_n:7.0/NRD90M/vXD10000M:userdebug/test-keys",
+                "ro.product.device": "K400_MT6580_32_N",
+                "ro.serialno": "SAWD89D06652H",
+                "ro.build.fingerprint": "G-tab/P789/P789:6.0/MRA58K/20180315.104211:user/release-keys",
                 "ro.boot.verifiedbootstate": self.verified_boot_state,
                 "ro.boot.flash.locked": self.flash_locked,
                 "ro.boot.veritymode": "",
@@ -251,7 +253,7 @@ class MockAdbDevice:
                             "ok": True,
                             "ready": bool(self.app_ready and "org.hearthos.panel" not in self.disabled_pkgs),
                             "version": self.expected_version,
-                            "version_code": 400,
+                            "version_code": 500,
                             "control_ticks": 3 if self.app_ready else 1,
                             "last_tick_age_sec": 1,
                             "actuator_fault": not self.app_ready,
@@ -357,7 +359,7 @@ def test_adb_pull_rejects_premature_clse_honors_maxdata_and_enrolls_pubkey_opens
 def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str] = None) -> tuple[Path, str]:
     monkeypatch.setattr("installer.package_bundle.verify_apk_badging", lambda *a, **k: None)
     repo_root = Path(__file__).resolve().parent.parent
-    apk = tmp_path / "hearth-os-panel-v0.4.0.apk"
+    apk = tmp_path / "hearth-os-panel-v0.5.0.apk"
     apk.write_bytes(b"PK\x03\x04mock-apk-data")
     boot = tmp_path / "hearth-boot-patched.img"
     boot.write_bytes(b"PATCHEDBOOT" + b"\x00" * (EXPECTED_BOOT_SIZE - 11))
@@ -366,8 +368,8 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     tarball = tmp_path / "bundle.tar.gz"
     info = package_openclaw_bundle(
         repo_root=repo_root,
-        version="0.4.0",
-        version_code=400,
+        version="0.5.0",
+        version_code=500,
         apk_path=apk,
         boot_img_path=boot,
         out_tarball=tarball,
@@ -378,7 +380,7 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     unpack_dir = tmp_path / "unpacked"
     with tarfile.open(tarball, "r:gz") as tf:
         tf.extractall(unpack_dir, filter="data")
-    return unpack_dir / "hearth-os-v0.4.0-openclaw", info["ota_public_key_hex"]
+    return unpack_dir / "hearth-os-v0.5.0-openclaw", info["ota_public_key_hex"]
 
 
 def test_installer_config_merge_readiness_gate_and_immutable_backup(tmp_path: Path, capsys, monkeypatch):
@@ -458,7 +460,7 @@ def test_installer_refuses_to_disable_stargate_when_app_readiness_fails(tmp_path
     )
     dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=False)
     # Plant a stale boot_healthy marker to prove C3/Mythos H3 is truly fixed!
-    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.4.0:400\n"
+    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.5.0:500\n"
     try:
         with pytest.raises(RuntimeError, match="readiness gate FAILED"):
             install_main([
@@ -566,8 +568,8 @@ def test_manifest_and_installer_reject_boot_image_without_base_stock_sha256(tmp_
     boot.write_bytes(b"BOOT" + b"\x00" * (EXPECTED_BOOT_SIZE - 4))
     with pytest.raises(ValueError, match="base_stock_boot_sha256"):
         build_signed_manifest(
-            version="0.4.0",
-            version_code=400,
+            version="0.5.0",
+            version_code=500,
             apk_path=apk,
             apk_url="https://example.invalid/app.apk",
             private_key_hex=kp.private_hex,

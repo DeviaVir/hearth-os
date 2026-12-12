@@ -244,14 +244,15 @@ def run_preflight(adb: AdbClient) -> dict:
         raise RuntimeError(f"Mandatory preflight probe failed (uname={rc_u}, cmdline={rc_c}, boot_block={rc_b})")
 
     device = props.get("ro.product.device", "")
-    if device != EXPECTED_DEVICE:
+    if device.lower() != EXPECTED_DEVICE.lower():
         raise RuntimeError(f"Wrong target device: expected {EXPECTED_DEVICE!r}, got {device!r}")
     if EXPECTED_KERNEL_SUBSTR not in uname or EXPECTED_ARCH_SUBSTR not in uname:
         raise RuntimeError(f"Unexpected kernel/arch in uname: {uname.strip()!r}")
 
     gate_state, safety_reason = evaluate_bootloader_safety_status(props, cmdline.strip())
     return {
-        "device": device,
+        "device": device.lower(),
+        "device_raw": device,
         "serial": props.get("ro.serialno", "") or "unknown",
         "uname": uname.strip(),
         "cmdline": cmdline.strip(),
@@ -271,7 +272,7 @@ def validate_baseline_backup(backup_dir: Path, preflight: dict) -> dict:
     mf = json.loads(mf_path.read_text(encoding="utf-8"))
     if not mf.get("is_immutable_baseline"):
         raise RuntimeError("Baseline manifest is not marked is_immutable_baseline=true")
-    if mf.get("device") != preflight["device"] or mf.get("serial") != preflight["serial"]:
+    if str(mf.get("device", "")).lower() != str(preflight["device"]).lower() or mf.get("serial") != preflight["serial"]:
         raise RuntimeError(
             f"Baseline backup device mismatch: backup=({mf.get('device')},{mf.get('serial')}) "
             f"connected=({preflight['device']},{preflight['serial']})"
