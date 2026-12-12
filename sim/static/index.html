@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>HearthOS — 720×720 Shelly Wall Display Gen 1 Simulator</title>
+<style>
+  :root {
+    --bg: #07090d;
+    --panel: #0b0e14;
+    --card: #131823;
+    --card-on: #1e2636;
+    --amber: #ff9f43;
+    --amber-glow: rgba(255, 159, 67, 0.22);
+    --text: #f3f6fb;
+    --muted: #7c879c;
+    --accent: #52c4ff;
+    --green: #3ddc97;
+    --danger: #ff5c5c;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  body {
+    margin: 0; padding: 24px; background: #030406; color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    display: flex; gap: 28px; justify-content: center; align-items: flex-start; flex-wrap: wrap;
+  }
+  .bezel {
+    padding: 18px; background: #14171f; border-radius: 28px;
+    box-shadow: 0 24px 80px rgba(0,0,0,0.85), inset 0 1px 0 rgba(255,255,255,0.08);
+  }
+  /* Exact 720x720 4-inch panel viewport */
+  .screen {
+    width: 720px; height: 720px; background: #000; border-radius: 14px;
+    overflow: hidden; position: relative; display: flex; flex-direction: column;
+    transition: opacity 0.25s ease;
+  }
+  .screen.night-sleep .ui-main { opacity: 0.08; pointer-events: none; }
+  .night-overlay {
+    display: none; position: absolute; inset: 0; background: #000;
+    flex-direction: column; align-items: center; justify-content: center; z-index: 20; cursor: pointer;
+  }
+  .screen.night-sleep .night-overlay { display: flex; }
+  .night-clock { font-size: 96px; font-weight: 200; color: #2b1d12; letter-spacing: 2px; }
+  .night-temp { font-size: 32px; color: #3a2618; margin-top: 8px; }
+  .ui-main { flex: 1; display: flex; flex-direction: column; padding: 22px; gap: 16px; background: var(--bg); }
+  .topbar { display: flex; justify-content: space-between; align-items: center; font-size: 16px; color: var(--muted); }
+  .pill { padding: 5px 12px; border-radius: 999px; background: var(--card); font-size: 14px; font-weight: 600; }
+  .pill.heating { background: var(--amber-glow); color: var(--amber); }
+  .tabs { display: flex; gap: 10px; }
+  .tab {
+    flex: 1; padding: 14px; border-radius: 14px; background: var(--card); color: var(--muted);
+    border: none; font-size: 18px; font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: var(--card-on); color: var(--text); outline: 2px solid rgba(255,159,67,0.45); }
+  .view { flex: 1; display: none; flex-direction: column; gap: 16px; }
+  .view.active { display: flex; }
+  .thermo-hero {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 45%, rgba(255,159,67,0.12), transparent 65%);
+    border-radius: 22px; border: 1px solid rgba(255,255,255,0.06);
+  }
+  .temp-big { font-size: 112px; font-weight: 300; line-height: 1; letter-spacing: -3px; }
+  .temp-sub { font-size: 22px; color: var(--muted); margin-top: 8px; }
+  .setpoint-row { display: flex; align-items: center; gap: 28px; margin-top: 22px; }
+  .round-btn {
+    width: 78px; height: 78px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.12);
+    background: var(--card); color: var(--text); font-size: 38px; cursor: pointer;
+  }
+  .round-btn:active { background: var(--amber); color: #000; }
+  .target-val { font-size: 46px; font-weight: 600; color: var(--amber); min-width: 140px; text-align: center; }
+  .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .preset-btn {
+    padding: 16px 8px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.06);
+    background: var(--card); color: var(--muted); font-size: 17px; font-weight: 600; cursor: pointer;
+  }
+  .preset-btn.active { background: var(--amber-glow); color: var(--amber); border-color: var(--amber); }
+  .tile-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  .tile {
+    padding: 18px; border-radius: 18px; background: var(--card); border: 1px solid rgba(255,255,255,0.06);
+    display: flex; flex-direction: column; gap: 10px; cursor: pointer;
+  }
+  .tile.on { background: linear-gradient(135deg, #252019, #181d29); border-color: rgba(255,159,67,0.45); }
+  .tile-title { font-size: 20px; font-weight: 600; }
+  .tile-sub { font-size: 14px; color: var(--muted); }
+  .scene-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .scene-btn {
+    padding: 16px 8px; border-radius: 14px; background: var(--card); border: 1px solid rgba(255,255,255,0.07);
+    color: var(--text); font-size: 16px; font-weight: 600; cursor: pointer;
+  }
+  .scene-btn.active { background: var(--amber); color: #0b0e14; }
+  input[type=range] { width: 100%; accent-color: var(--amber); }
+  .sim-panel {
+    width: 370px; background: #0f131b; border-radius: 18px; padding: 20px;
+    border: 1px solid rgba(255,255,255,0.08); display: flex; flex-direction: column; gap: 14px;
+  }
+  .sim-panel h3 { margin: 0; font-size: 16px; color: var(--amber); text-transform: uppercase; letter-spacing: 1px; }
+  .ctrl { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+  .ctrl-row { display: flex; justify-content: space-between; gap: 8px; }
+  .sim-btn {
+    padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12);
+    background: #182030; color: var(--text); font-size: 13px; cursor: pointer;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #9fb0c8; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <div class="bezel">
+    <div id="screen" class="screen">
+      <div class="night-overlay" onclick="wakeScreen()">
+        <div id="night-clock" class="night-clock">02:15</div>
+        <div id="night-temp" class="night-temp">20.5° · Heating Idle</div>
+        <div style="color:#222;margin-top:24px;font-size:14px;">Tap anywhere to wake</div>
+      </div>
+      <div class="ui-main">
+        <div class="topbar">
+          <div><strong>HearthOS</strong> · Bedroom</div>
+          <div id="status-pill" class="pill">Idle</div>
+          <div id="sensor-pill" class="pill">BLE · 46% RH</div>
+        </div>
+
+        <div id="view-thermo" class="view active">
+          <div class="thermo-hero">
+            <div id="cur-temp" class="temp-big">20.5°</div>
+            <div id="temp-meta" class="temp-sub">Target 21.0° · Schedule</div>
+            <div class="setpoint-row">
+              <button class="round-btn" onclick="deltaTarget(-0.5)">−</button>
+              <div id="target-val" class="target-val">21.0°</div>
+              <button class="round-btn" onclick="deltaTarget(+0.5)">+</button>
+            </div>
+          </div>
+          <div class="preset-row">
+            <button id="p-schedule" class="preset-btn" onclick="setPreset('schedule')">Schedule</button>
+            <button id="p-boost" class="preset-btn" onclick="setPreset('boost')">Boost</button>
+            <button id="p-eco" class="preset-btn" onclick="setPreset('eco')">Eco</button>
+            <button id="p-away" class="preset-btn" onclick="setPreset('away')">Away</button>
+          </div>
+        </div>
+
+        <div id="view-hue" class="view">
+          <div style="font-size:15px;color:var(--muted);">Philips Hue Local Bridge v2 (Zero Cloud)</div>
+          <div id="hue-tiles" class="tile-grid"></div>
+          <div style="font-size:15px;color:var(--muted);margin-top:4px;">Scenes</div>
+          <div id="hue-scenes" class="scene-row"></div>
+        </div>
+
+        <div id="view-sys" class="view">
+          <div class="tile-grid">
+            <div class="tile" onclick="sleepScreen()">
+              <div class="tile-title">Night Sleep Mode</div>
+              <div class="tile-sub">True pitch-black bedroom mode (BL=1)</div>
+            </div>
+            <div class="tile" id="relay-tile">
+              <div class="tile-title">Heating Relay 0</div>
+              <div id="relay-sub" class="tile-sub">OFF · /sys/.../red_enable</div>
+            </div>
+            <div class="tile">
+              <div class="tile-title">Signed OTA</div>
+              <div id="ota-sub" class="tile-sub">v0.1.0 · Ed25519 verified</div>
+            </div>
+            <div class="tile">
+              <div class="tile-title">Home Assistant</div>
+              <div id="ha-sub" class="tile-sub">Local MQTT auto-discovery</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button id="tab-thermo" class="tab active" onclick="switchTab('thermo')">Thermostat</button>
+          <button id="tab-hue" class="tab" onclick="switchTab('hue')">Philips Hue</button>
+          <button id="tab-sys" class="tab" onclick="switchTab('sys')">System</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sim-panel">
+    <h3>Phase 0 Hardware Simulator</h3>
+    <div class="ctrl">
+      <div class="ctrl-row"><span>Room Ambient Temp</span><span id="sim-temp-val">20.5 °C</span></div>
+      <input id="sim-temp" type="range" min="12" max="28" step="0.1" value="20.5" oninput="updateEnv({ambient_temp_c: parseFloat(this.value)})" />
+    </div>
+    <div class="ctrl">
+      <div class="ctrl-row"><span>so6212d Ambient Lux</span><span id="sim-lux-val">120 lx</span></div>
+      <input id="sim-lux" type="range" min="0" max="400" step="1" value="120" oninput="updateEnv({lux: parseFloat(this.value)})" />
+    </div>
+    <div class="ctrl-row">
+      <button class="sim-btn" onclick="stepSim(300)">Step +5 min</button>
+      <button class="sim-btn" onclick="toggleWindow()">Toggle Open Window</button>
+    </div>
+    <div class="ctrl-row">
+      <button class="sim-btn" onclick="toggleBle()">Toggle BLE Sensor</button>
+      <button class="sim-btn" onclick="pairHue()">Hue Link + Pair</button>
+    </div>
+    <div id="sim-debug" class="mono">Connecting...</div>
+  </div>
+
+<script>
+const HUE_KEY = "hearth-sim-demo-key";
+let latest = null;
+
+function switchTab(name) {
+  for (const t of ['thermo', 'hue', 'sys']) {
+    document.getElementById('view-' + t).classList.toggle('active', t === name);
+    document.getElementById('tab-' + t).classList.toggle('active', t === name);
+  }
+}
+
+async function post(url, body, headers={}) {
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)});
+  return r.json();
+}
+async function put(url, body, headers={}) {
+  const r = await fetch(url, {method:'PUT', headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)});
+  return r.json();
+}
+
+async function deltaTarget(d) {
+  if (!latest) return;
+  const next = Math.round((latest.thermostat.active_target_c + d) * 2) / 2;
+  render(await post('/api/thermostat/target', {target_c: next}));
+}
+async function setPreset(p) { render(await post('/api/thermostat/preset', {preset: p})); }
+async function updateEnv(patch) { render(await post('/api/hal/environment', patch)); }
+async function stepSim(seconds) { render(await post('/api/hal/step', {seconds})); }
+async function toggleWindow() { if (latest) render(await post('/api/hal/environment', {window_open: !latest.hal.window_open})); }
+async function toggleBle() { if (latest) render(await post('/api/hal/environment', {ble_enabled: !latest.thermostat.ble_enabled})); }
+async function sleepScreen() { render(await post('/api/hal/backlight', {brightness: 1})); }
+async function wakeScreen() { render(await post('/api/hal/backlight', {brightness: 160})); }
+
+async function pairHue() {
+  await post('/api/hal/environment', {link_button_pressed: true});
+  const res = await post('/hue/api', {devicetype: 'hearthos#sim'});
+  alert('Hue Pair Result: ' + JSON.stringify(res));
+}
+async function toggleHueLight(id, curOn) {
+  await put('/hue/clip/v2/resource/light/' + id, {on: {on: !curOn}}, {'hue-application-key': HUE_KEY});
+  render(await (await fetch('/api/state')).json());
+}
+async function dimHueLight(id, val, ev) {
+  ev.stopPropagation();
+  await put('/hue/clip/v2/resource/light/' + id, {on: {on: true}, dimming: {brightness: parseFloat(val)}}, {'hue-application-key': HUE_KEY});
+}
+async function recallScene(id) {
+  await put('/hue/clip/v2/resource/scene/' + id, {recall: {action: 'active'}}, {'hue-application-key': HUE_KEY});
+  render(await (await fetch('/api/state')).json());
+}
+
+function render(st) {
+  latest = st;
+  const th = st.thermostat;
+  const hal = st.hal;
+  const cur = th.current_temp_c !== null ? th.current_temp_c.toFixed(1) + '°' : '--.-°';
+  document.getElementById('cur-temp').textContent = cur;
+  document.getElementById('target-val').textContent = th.active_target_c.toFixed(1) + '°';
+  document.getElementById('temp-meta').textContent = `Target ${th.active_target_c.toFixed(1)}° · ${th.preset.toUpperCase()} · ${th.active_sensor}`;
+  const sp = document.getElementById('status-pill');
+  sp.textContent = th.state.toUpperCase();
+  sp.classList.toggle('heating', th.relay_on);
+  document.getElementById('sensor-pill').textContent = `${hal.ambient_humidity_pct}% RH · ${hal.lux} lx`;
+  for (const p of ['schedule', 'boost', 'eco', 'away']) {
+    document.getElementById('p-' + p).classList.toggle('active', th.preset === p);
+  }
+  document.getElementById('screen').classList.toggle('night-sleep', st.night_mode);
+  document.getElementById('night-temp').textContent = `${cur} · ${th.state}`;
+  document.getElementById('relay-sub').textContent = `${hal.relay0_on ? 'ON' : 'OFF'} · red_enable=${hal.relay0_on ? 1 : 0}`;
+  document.getElementById('ha-sub').textContent = `${st.mqtt.discovery_count} HA entities published`;
+
+  const tiles = document.getElementById('hue-tiles');
+  tiles.innerHTML = st.hue.lights.map(l => `
+    <div class="tile ${l.on.on ? 'on' : ''}" onclick="toggleHueLight('${l.id}', ${l.on.on})">
+      <div class="tile-title">${l.metadata.name}</div>
+      <div class="tile-sub">${l.on.on ? Math.round(l.dimming.brightness) + '% · ' + Math.round(1e6/l.color_temperature.mirek) + 'K' : 'Off'}</div>
+      <input type="range" min="1" max="100" value="${Math.round(l.dimming.brightness)}"
+             onclick="event.stopPropagation()" onchange="dimHueLight('${l.id}', this.value, event)" />
+    </div>
+  `).join('');
+
+  const scenes = document.getElementById('hue-scenes');
+  scenes.innerHTML = st.hue.scenes.map(s => `
+    <button class="scene-btn ${s.status.active === 'static' ? 'active' : ''}" onclick="recallScene('${s.id}')">${s.metadata.name}</button>
+  `).join('');
+
+  document.getElementById('sim-temp-val').textContent = `${hal.ambient_temp_c.toFixed(1)} °C`;
+  document.getElementById('sim-lux-val').textContent = `${hal.lux} lx`;
+  document.getElementById('sim-debug').textContent =
+    `SHT3x raw: ${hal.sht3x_raw_temp_c}°C (comp: ${hal.sht3x_compensated_temp_c}°C, drift: +${hal.self_heat_offset_c}°C)\n` +
+    `CPU: ${hal.cpu_temp_c}°C · BL: ${hal.backlight}/255 · WindowOpen: ${hal.window_open}\n` +
+    `Reason: ${th.reason}`;
+}
+
+async function boot() {
+  render(await (await fetch('/api/state')).json());
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+  ws.onmessage = (ev) => render(JSON.parse(ev.data));
+}
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+name: HearthOS Signed OTA Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching VERSION (e.g. v0.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Verify required release signing secrets and tag match VERSION
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          HEARTH_KEYSTORE_BASE64: ${{ secrets.HEARTH_KEYSTORE_BASE64 }}
+          HEARTH_KEYSTORE_PASS: ${{ secrets.HEARTH_KEYSTORE_PASS }}
+          HEARTH_OTA_ED25519_PRIVATE_HEX: ${{ secrets.HEARTH_OTA_ED25519_PRIVATE_HEX }}
+        run: |
+          test -n "$HEARTH_KEYSTORE_BASE64" || { echo "Missing HEARTH_KEYSTORE_BASE64 secret" >&2; exit 1; }
+          test -n "$HEARTH_KEYSTORE_PASS" || { echo "Missing HEARTH_KEYSTORE_PASS secret" >&2; exit 1; }
+          test -n "$HEARTH_OTA_ED25519_PRIVATE_HEX" || { echo "Missing HEARTH_OTA_ED25519_PRIVATE_HEX secret" >&2; exit 1; }
+          TAG_VER="${RELEASE_TAG#v}"
+          FILE_VER="$(sed -n '1p' VERSION | tr -d '[:space:]')"
+          test "$TAG_VER" = "$FILE_VER" || { echo "Tag v$TAG_VER != VERSION ($FILE_VER)" >&2; exit 1; }
+      - name: Install Android SDK and Python dependencies
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          pip install -e ".[dev]"
+      - name: Build release APK with persistent release keystore
+        env:
+          HEARTH_KEYSTORE_BASE64: ${{ secrets.HEARTH_KEYSTORE_BASE64 }}
+          HEARTH_KEYSTORE_PASS: ${{ secrets.HEARTH_KEYSTORE_PASS }}
+        run: |
+          umask 077
+          TMP_KEYDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_KEYDIR"' EXIT
+          printf '%s' "$HEARTH_KEYSTORE_BASE64" | base64 -d > "$TMP_KEYDIR/release.keystore"
+          HEARTH_REQUIRE_RELEASE_KEY=1 \
+            HEARTH_KEYSTORE="$TMP_KEYDIR/release.keystore" \
+            ./app/build.sh
+      - name: Run full verification suite before signing release
+        run: pytest -v
+      - name: Sign Ed25519 OTA manifest.json and verify compiled pubkey pin
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          HEARTH_OTA_ED25519_PRIVATE_HEX: ${{ secrets.HEARTH_OTA_ED25519_PRIVATE_HEX }}
+        run: |
+          umask 077
+          TMP_KEYDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_KEYDIR"' EXIT
+          FILE_VER="$(sed -n '1p' VERSION | tr -d '[:space:]')"
+          FILE_CODE="$(sed -n '2p' VERSION | tr -d '[:space:]')"
+          printf '%s\n' "$HEARTH_OTA_ED25519_PRIVATE_HEX" > "$TMP_KEYDIR/ed25519.key"
+          python3 -m ota.release \
+            --version "$FILE_VER" \
+            --version-code "$FILE_CODE" \
+            --apk "dist/hearth-os-panel-v${FILE_VER}.apk" \
+            --apk-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/hearth-os-panel-v${FILE_VER}.apk" \
+            --private-key "$TMP_KEYDIR/ed25519.key" \
+            --require-key \
+            --verify-pinned-pubkey \
+            --out-manifest dist/manifest.json \
+            --out-pubkey dist/ota-public-key.hex
+          python3 -m installer.package_bundle \
+            --apk "dist/hearth-os-panel-v${FILE_VER}.apk" \
+            --private-key "$TMP_KEYDIR/ed25519.key" \
+            --out "dist/hearth-os-v${FILE_VER}-userspace-openclaw.tar.gz"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ contains(inputs.tag, '-') || startsWith(inputs.tag, 'v0.') }}
+          make_latest: ${{ !(contains(inputs.tag, '-') || startsWith(inputs.tag, 'v0.')) }}
+          files: |
+            dist/hearth-os-panel-*.apk
+            dist/manifest.json
+            dist/ota-public-key.hex
+            dist/hearth-os-*-userspace-openclaw.tar.gz
+            dist/hearth-os-*-userspace-openclaw.tar.gz.sha256

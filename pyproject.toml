@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hearth-os"
+version = "0.4.0"
+description = "Open-source local-first firmware, MT6580 kernel patcher, 720x720 Android launcher, Philips Hue v2 & Google Cast v2 controller, and signed OTA stack for Shelly Wall Display Gen 1 (X1)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "unicorn>=2.1.0",
+    "capstone>=5.0.0",
+    "cryptography>=42.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["kernel*", "installer*", "ota*", "sim*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+sim = ["static/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

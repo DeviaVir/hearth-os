@@ -1,0 +1,465 @@
+package org.hearthos.panel;
+
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+
+/**
+ * Persistent local configuration with:
+ *   - Durable config.corrupt.lock sentinel that SURVIVES process restarts & reboots (C1 / Mythos #1).
+ *   - Redundant commissioning.json requiring explicit "relayInverted" key (rejects "{}"), auto-resynced
+ *     on load if missing or stale (Mythos #2), and failing saveAtomic() if commissioning write fails.
+ *   - Persisted hueCertPinSha256, overtempLatched, overtempSources, maxRuntimeCooldownUntilWallSec,
+ *     and unredacted private otaManifestUrl on disk.
+ */
+public final class HearthConfig {
+    private static final Object IO_LOCK = new Object();
+    private static final int MAX_CONFIG_BYTES = 131072;
+
+    public volatile String roomName = "Bedroom";
+    public volatile String deviceId = generateRandomId("hearth_");
+    public volatile String apiToken = generateRandomHex(16);
+
+    public volatile boolean coolingInstalled = false;
+    public volatile boolean relayInverted = false;
+    public volatile double maxSafeTempC = 32.0;
+    public volatile boolean overtempLatched = false;
+    public volatile String overtempSources = "";
+    public volatile int maxContinuousHeatSec = 14400;
+    public volatile long maxRuntimeCooldownUntilWallSec = 0L;
+    public volatile long continuousHeatStartWallSec = 0L;
+
+    public transient volatile boolean configCorrupt = false;
+    public transient volatile boolean polarityKnown = true;
+    public transient volatile boolean needsMigrationSave = false;
+
+    public volatile String mode = "heat";
+    public volatile String preset = "schedule";
+    public volatile double targetC = 21.0;
+    public volatile double ecoTargetC = 18.5;
+    public volatile double awayTargetC = 16.0;
+    public volatile double frostProtectC = 7.0;
+    public volatile double tempOffsetC = 0.0;
+    public volatile double hysteresisC = 0.3;
+    public volatile int sensorTimeoutSec = 300;
+    public volatile int bleSensorTimeoutSec = 900;
+    public volatile double failsafeDutyCycle = 0.25;
+    public volatile boolean earlyStartEnabled = true;
+    public volatile boolean openWindowEnabled = true;
+
+    public volatile String bleSensorMac = "";
+
+    public volatile int activeBrightness = 150;
+    public volatile int nightWakeBrightness = 28;
+    public volatile int nightBrightness = 1;
+    public volatile float nightLuxThreshold = 8.0f;
+    public volatile int sleepTimeoutSec = 45;
+
+    public volatile String hueBridgeIp = "";
+    public volatile String hueAppKey = "";
+    public volatile String hueCertPinSha256 = "";
+    public volatile String huePrimaryGroupId = "";
+
+    public volatile String mqttHost = "";
+    public volatile int mqttPort = 1883;
+    public volatile String mqttUser = "";
+    public volatile String mqttPassword = "";
+
+    public volatile String castHost = "";
+    public volatile int castPort = 8009;
+    public volatile String castSpeakerName = "";
+    public volatile String castStableId = "";
+    public volatile String castPresets = "Chill Mix,Focus,Morning";
+
+    public volatile boolean otaAutoCheck = false;
+    public volatile String otaManifestUrl = "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json";
+
+    public static String generateRandomHex(int numBytes) {
+        byte[] b = new byte[numBytes];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(numBytes * 2);
+        for (byte x : b) sb.append(String.format("%02x", x & 0xFF));
+        return sb.toString();
+    }
+
+    private static String generateRandomId(String prefix) {
+        return prefix + generateRandomHex(4);
+    }
+
+    public static boolean isFiniteInRange(double v, double lo, double hi) {
+        return !Double.isNaN(v) && !Double.isInfinite(v) && v >= lo && v <= hi;
+    }
+
+    public static double clampFinite(double v, double lo, double hi, double fallback) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return fallback;
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    public void rotateApiToken() {
+        this.apiToken = generateRandomHex(16);
+    }
+
+    public static File commissioningFileFor(File configFile) {
+        if (configFile == null || configFile.getParentFile() == null) return null;
+        return new File(configFile.getParentFile(), "commissioning.json");
+    }
+
+    public static File corruptLockFileFor(File configFile) {
+        if (configFile == null || configFile.getParentFile() == null) return null;
+        return new File(configFile.getParentFile(), "config.corrupt.lock");
+    }
+
+    private static byte[] readAllBounded(File f, int maxBytes) throws Exception {
+        try (FileInputStream fis = new FileInputStream(f); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int total = 0, n;
+            while ((n = fis.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IllegalStateException("Config exceeds " + maxBytes + " bytes");
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        }
+    }
+
+    public static HearthConfig load(File file) {
+        HearthConfig cfg = new HearthConfig();
+        File commFile = commissioningFileFor(file);
+        File lockFile = corruptLockFileFor(file);
+        boolean recoveredComm = false;
+        boolean commRelayInv = false;
+        boolean commCooling = false;
+        boolean commOt = false;
+        String commOtSrc = "";
+        long commCooldown = 0L;
+        long commHeatStart = 0L;
+
+        if (commFile != null && commFile.exists()) {
+            synchronized (IO_LOCK) {
+                try {
+                    String ctxt = new String(readAllBounded(commFile, 8192), StandardCharsets.UTF_8).trim();
+                    if (ctxt.startsWith("{")) {
+                        JSONObject cj = new JSONObject(ctxt);
+                        // C1: Require explicit boolean relayInverted key (reject empty "{}"!)
+                        if (cj.has("relayInverted") && cj.get("relayInverted") instanceof Boolean) {
+                            commRelayInv = cj.getBoolean("relayInverted");
+                            commCooling = cj.optBoolean("coolingInstalled", false);
+                            commOt = cj.optBoolean("overtempLatched", false);
+                            commOtSrc = cj.optString("overtempSources", "");
+                            commCooldown = Math.max(0L, cj.optLong("maxRuntimeCooldownUntilWallSec", 0L));
+                            commHeatStart = Math.max(0L, cj.optLong("continuousHeatStartWallSec", 0L));
+                            cfg.relayInverted = commRelayInv;
+                            cfg.coolingInstalled = commCooling;
+                            cfg.overtempLatched = commOt;
+                            cfg.overtempSources = commOtSrc;
+                            cfg.maxRuntimeCooldownUntilWallSec = commCooldown;
+                            cfg.continuousHeatStartWallSec = commHeatStart;
+                            recoveredComm = true;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // C1 / Mythos #1: Persistent corrupt-lock survives restarts/reboots until explicitly cleared!
+        boolean lockPresent = lockFile != null && lockFile.exists();
+        if (file == null || !file.exists()) {
+            if (lockPresent || recoveredComm) {
+                // Missing config.json while prior commissioning or corrupt lock exists -> MUST fail safe!
+                cfg.configCorrupt = true;
+                cfg.mode = "off";
+                cfg.polarityKnown = recoveredComm;
+                return cfg;
+            }
+            // Genuine first boot on uncommissioned device
+            cfg.needsMigrationSave = true;
+            cfg.polarityKnown = true;
+            return cfg;
+        }
+        if (lockPresent) {
+            cfg.configCorrupt = true;
+            cfg.mode = "off";
+            cfg.polarityKnown = recoveredComm;
+            return cfg;
+        }
+
+        synchronized (IO_LOCK) {
+            try {
+                byte[] raw = readAllBounded(file, MAX_CONFIG_BYTES);
+                if (raw.length == 0) throw new IllegalStateException("Empty config.json");
+                String text = new String(raw, StandardCharsets.UTF_8).trim();
+                if (!text.startsWith("{")) throw new IllegalStateException("config.json is not a JSON object");
+                JSONObject j = new JSONObject(text);
+                cfg.roomName = j.optString("roomName", cfg.roomName);
+
+                String loadedId = j.optString("deviceId", "");
+                if (!loadedId.isEmpty()) cfg.deviceId = loadedId;
+                else cfg.needsMigrationSave = true;
+
+                String loadedTok = j.optString("apiToken", "");
+                if (loadedTok.length() >= 16) cfg.apiToken = loadedTok;
+                else cfg.needsMigrationSave = true;
+
+                if (j.has("coolingInstalled")) {
+                    Object ci = j.get("coolingInstalled");
+                    if (!(ci instanceof Boolean)) throw new IllegalStateException("Non-boolean coolingInstalled in config.json");
+                    cfg.coolingInstalled = (Boolean) ci;
+                }
+                if (j.has("relayInverted")) {
+                    Object ri = j.get("relayInverted");
+                    if (!(ri instanceof Boolean)) throw new IllegalStateException("Non-boolean relayInverted in config.json");
+                    cfg.relayInverted = (Boolean) ri;
+                }
+                cfg.maxSafeTempC = clampFinite(j.optDouble("maxSafeTempC", 32.0), 22.0, 40.0, 32.0);
+                // Pass-5/6 H2: Reconcile divergent dual-file safety state CONSERVATIVELY so power loss between
+                // commissioning.json and config.json writes NEVER drops a just-latched overtemp or cooldown!
+                boolean mainOt = j.has("overtempLatched") && j.optBoolean("overtempLatched", false);
+                String mainOtSrc = j.has("overtempSources") ? j.optString("overtempSources", "") : "";
+                cfg.overtempLatched = mainOt || (recoveredComm && commOt);
+                cfg.overtempSources = cfg.overtempLatched ? unionCsvSources(mainOtSrc, recoveredComm ? commOtSrc : "") : "";
+                cfg.maxContinuousHeatSec = Math.max(0, Math.min(86400, j.optInt("maxContinuousHeatSec", 14400)));
+                long mainCooldown = j.has("maxRuntimeCooldownUntilWallSec")
+                        ? Math.max(0L, j.optLong("maxRuntimeCooldownUntilWallSec", 0L)) : 0L;
+                cfg.maxRuntimeCooldownUntilWallSec = Math.max(recoveredComm ? commCooldown : 0L, mainCooldown);
+                long mainHeatStart = j.has("continuousHeatStartWallSec")
+                        ? Math.max(0L, j.optLong("continuousHeatStartWallSec", 0L)) : 0L;
+                if (recoveredComm && commHeatStart > 0L && mainHeatStart > 0L) {
+                    cfg.continuousHeatStartWallSec = Math.min(commHeatStart, mainHeatStart);
+                } else {
+                    cfg.continuousHeatStartWallSec = Math.max(recoveredComm ? commHeatStart : 0L, mainHeatStart);
+                }
+
+                // Resync commissioning.json & config.json immediately if missing or diverged on ANY safety field!
+                if (!recoveredComm
+                        || commRelayInv != cfg.relayInverted
+                        || commCooling != cfg.coolingInstalled
+                        || commOt != cfg.overtempLatched
+                        || !commOtSrc.equals(cfg.overtempSources)
+                        || commCooldown != cfg.maxRuntimeCooldownUntilWallSec
+                        || commHeatStart != cfg.continuousHeatStartWallSec
+                        || mainOt != cfg.overtempLatched
+                        || !mainOtSrc.equals(cfg.overtempSources)
+                        || mainCooldown != cfg.maxRuntimeCooldownUntilWallSec
+                        || mainHeatStart != cfg.continuousHeatStartWallSec) {
+                    cfg.needsMigrationSave = true;
+                }
+
+                String m = j.optString("mode", "heat");
+                if ("heat".equals(m) || "off".equals(m) || ("cool".equals(m) && cfg.coolingInstalled)) {
+                    cfg.mode = m;
+                } else {
+                    cfg.mode = "off";
+                }
+                String p = j.optString("preset", "schedule");
+                if ("schedule".equals(p) || "manual".equals(p) || "eco".equals(p) || "away".equals(p) || "boost".equals(p)) {
+                    cfg.preset = p;
+                }
+                cfg.targetC = clampFinite(j.optDouble("targetC", 21.0), 5.0, 30.0, 21.0);
+                cfg.ecoTargetC = clampFinite(j.optDouble("ecoTargetC", 18.5), 5.0, 28.0, 18.5);
+                cfg.awayTargetC = clampFinite(j.optDouble("awayTargetC", 16.0), 5.0, 25.0, 16.0);
+                cfg.frostProtectC = clampFinite(j.optDouble("frostProtectC", 7.0), 4.0, 15.0, 7.0);
+                cfg.tempOffsetC = clampFinite(j.optDouble("tempOffsetC", 0.0), -5.0, 5.0, 0.0);
+                cfg.hysteresisC = clampFinite(j.optDouble("hysteresisC", 0.3), 0.1, 2.0, 0.3);
+                cfg.sensorTimeoutSec = Math.max(60, Math.min(1800, j.optInt("sensorTimeoutSec", 300)));
+                cfg.bleSensorTimeoutSec = Math.max(120, Math.min(3600, j.optInt("bleSensorTimeoutSec", 900)));
+                cfg.failsafeDutyCycle = clampFinite(j.optDouble("failsafeDutyCycle", 0.25), 0.0, 0.5, 0.25);
+                cfg.earlyStartEnabled = j.optBoolean("earlyStartEnabled", true);
+                cfg.openWindowEnabled = j.optBoolean("openWindowEnabled", true);
+                cfg.bleSensorMac = j.optString("bleSensorMac", "");
+                cfg.activeBrightness = Math.max(10, Math.min(255, j.optInt("activeBrightness", 150)));
+                cfg.nightWakeBrightness = Math.max(5, Math.min(80, j.optInt("nightWakeBrightness", 28)));
+                cfg.nightBrightness = Math.max(0, Math.min(10, j.optInt("nightBrightness", 1)));
+                cfg.nightLuxThreshold = (float) clampFinite(j.optDouble("nightLuxThreshold", 8.0), 0.0, 200.0, 8.0);
+                cfg.sleepTimeoutSec = Math.max(15, Math.min(600, j.optInt("sleepTimeoutSec", 45)));
+                cfg.hueBridgeIp = j.optString("hueBridgeIp", "");
+                cfg.hueAppKey = j.optString("hueAppKey", "");
+                cfg.hueCertPinSha256 = j.optString("hueCertPinSha256", "");
+                cfg.huePrimaryGroupId = j.optString("huePrimaryGroupId", "");
+                cfg.mqttHost = j.optString("mqttHost", "");
+                cfg.mqttPort = Math.max(1, Math.min(65535, j.optInt("mqttPort", 1883)));
+                cfg.mqttUser = j.optString("mqttUser", "");
+                cfg.mqttPassword = j.optString("mqttPassword", "");
+                cfg.castHost = j.optString("castHost", "");
+                cfg.castPort = Math.max(1, Math.min(65535, j.optInt("castPort", 8009)));
+                cfg.castSpeakerName = j.optString("castSpeakerName", "");
+                cfg.castStableId = j.optString("castStableId", "");
+                cfg.castPresets = j.optString("castPresets", cfg.castPresets);
+                cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", false);
+                cfg.otaManifestUrl = j.optString("otaManifestUrl", cfg.otaManifestUrl);
+                cfg.polarityKnown = true;
+            } catch (Exception e) {
+                // Pass-5 H1: ONLY quarantine config.json if durable config.corrupt.lock persisted!
+                // If sentinel creation fails (e.g. read-only/full dir), keep corrupt file in place so restarts stay locked!
+                cfg.configCorrupt = true;
+                cfg.mode = "off";
+                cfg.polarityKnown = recoveredComm;
+                boolean lockPersisted = false;
+                if (lockFile != null) {
+                    lockPersisted = writeAtomicBytes(
+                            lockFile, ("corrupt:" + System.currentTimeMillis() + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+                if (lockPersisted) {
+                    try {
+                        File quarantined = new File(file.getParentFile(), file.getName() + ".corrupt-" + System.currentTimeMillis());
+                        file.renameTo(quarantined);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return cfg;
+    }
+
+    public JSONObject toDiskJson() {
+        JSONObject j = toPublicRedactedJson();
+        try {
+            j.put("apiToken", apiToken);
+            j.put("hueAppKey", hueAppKey);
+            j.put("hueCertPinSha256", hueCertPinSha256);
+            j.put("mqttUser", mqttUser);
+            j.put("mqttPassword", mqttPassword);
+            j.put("otaManifestUrl", otaManifestUrl);
+        } catch (Exception ignored) {
+        }
+        return j;
+    }
+
+    public JSONObject toPublicRedactedJson() {
+        JSONObject j = new JSONObject();
+        try {
+            j.put("roomName", roomName);
+            j.put("deviceId", deviceId);
+            j.put("coolingInstalled", coolingInstalled);
+            j.put("relayInverted", relayInverted);
+            j.put("maxSafeTempC", maxSafeTempC);
+            j.put("overtempLatched", overtempLatched);
+            j.put("overtempSources", overtempSources);
+            j.put("maxContinuousHeatSec", maxContinuousHeatSec);
+            j.put("maxRuntimeCooldownUntilWallSec", maxRuntimeCooldownUntilWallSec);
+            j.put("continuousHeatStartWallSec", continuousHeatStartWallSec);
+            j.put("configCorrupt", configCorrupt);
+            j.put("polarityKnown", polarityKnown);
+            j.put("mode", mode);
+            j.put("preset", preset);
+            j.put("targetC", targetC);
+            j.put("ecoTargetC", ecoTargetC);
+            j.put("awayTargetC", awayTargetC);
+            j.put("frostProtectC", frostProtectC);
+            j.put("tempOffsetC", tempOffsetC);
+            j.put("hysteresisC", hysteresisC);
+            j.put("sensorTimeoutSec", sensorTimeoutSec);
+            j.put("bleSensorTimeoutSec", bleSensorTimeoutSec);
+            j.put("failsafeDutyCycle", failsafeDutyCycle);
+            j.put("earlyStartEnabled", earlyStartEnabled);
+            j.put("openWindowEnabled", openWindowEnabled);
+            j.put("bleSensorMac", bleSensorMac);
+            j.put("activeBrightness", activeBrightness);
+            j.put("nightWakeBrightness", nightWakeBrightness);
+            j.put("nightBrightness", nightBrightness);
+            j.put("nightLuxThreshold", nightLuxThreshold);
+            j.put("sleepTimeoutSec", sleepTimeoutSec);
+            j.put("hueBridgeIp", hueBridgeIp);
+            j.put("huePaired", hueAppKey != null && !hueAppKey.isEmpty());
+            j.put("hueCertPinned", hueCertPinSha256 != null && !hueCertPinSha256.isEmpty());
+            j.put("huePrimaryGroupId", huePrimaryGroupId);
+            j.put("mqttHost", mqttHost);
+            j.put("mqttPort", mqttPort);
+            j.put("mqttUserSet", mqttUser != null && !mqttUser.isEmpty());
+            j.put("mqttPasswordSet", mqttPassword != null && !mqttPassword.isEmpty());
+            j.put("castHost", castHost);
+            j.put("castPort", castPort);
+            j.put("castSpeakerName", castSpeakerName);
+            j.put("castStableId", castStableId);
+            j.put("castPresets", castPresets);
+            j.put("otaAutoCheck", otaAutoCheck);
+            j.put("otaManifestUrl", stripUrlCredentials(otaManifestUrl));
+        } catch (Exception ignored) {
+        }
+        return j;
+    }
+
+    private static String stripUrlCredentials(String url) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        String base = q >= 0 ? url.substring(0, q) : url;
+        return base.replaceFirst("://[^/@]+@", "://");
+    }
+
+    private static boolean writeAtomicBytes(File target, byte[] data) {
+        File tmp = null;
+        try {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            tmp = File.createTempFile("hearth-cfg-", ".tmp", parent);
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(data);
+                fos.getFD().sync();
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.delete();
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            if (tmp != null) tmp.delete();
+            return false;
+        }
+    }
+
+    /**
+     * Atomically persist BOTH config.json AND commissioning.json.
+     * Refuses to save while configCorrupt==true and propagates commissioning write failures (C1)!
+     */
+    public boolean saveAtomic(File file) {
+        if (file == null || configCorrupt) return false;
+        synchronized (IO_LOCK) {
+            byte[] mainBytes;
+            byte[] commBytes;
+            try {
+                mainBytes = toDiskJson().toString(2).getBytes(StandardCharsets.UTF_8);
+                JSONObject cj = new JSONObject();
+                cj.put("relayInverted", relayInverted);
+                cj.put("coolingInstalled", coolingInstalled);
+                cj.put("overtempLatched", overtempLatched);
+                cj.put("overtempSources", overtempSources);
+                cj.put("maxRuntimeCooldownUntilWallSec", maxRuntimeCooldownUntilWallSec);
+                cj.put("continuousHeatStartWallSec", continuousHeatStartWallSec);
+                commBytes = cj.toString(2).getBytes(StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                return false;
+            }
+            if (mainBytes.length > MAX_CONFIG_BYTES) return false;
+            File commFile = commissioningFileFor(file);
+            if (commFile != null && !writeAtomicBytes(commFile, commBytes)) {
+                return false; // C1: Never report success if commissioning backup write failed!
+            }
+            if (!writeAtomicBytes(file, mainBytes)) {
+                return false;
+            }
+            needsMigrationSave = false;
+            return true;
+        }
+    }
+
+    private static String unionCsvSources(String a, String b) {
+        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+        for (String raw : new String[]{a, b}) {
+            if (raw == null || raw.trim().isEmpty()) continue;
+            for (String s : raw.split(",")) {
+                String t = s.trim();
+                if (!t.isEmpty()) set.add(t);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String s : set) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+}

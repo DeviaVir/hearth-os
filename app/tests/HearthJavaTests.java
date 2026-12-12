@@ -1,0 +1,519 @@
+import org.hearthos.panel.*;
+import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Calendar;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Comprehensive JVM verification suite testing ALL Pass-1 & Pass-2 security, safety,
+ * protocol, and 24-hour winter soak invariants directly on production Java classes.
+ */
+public final class HearthJavaTests {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError("FAIL: " + msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        String manifestJson = new String(Files.readAllBytes(new File(args[0]).toPath()), StandardCharsets.UTF_8);
+        String pubKeyHex = args[1].trim();
+        byte[] btHiRes = Ed25519Verifier.hexToBytes(args[2].trim());
+        byte[] btCompactBtn = Ed25519Verifier.hexToBytes(args[3].trim());
+        String sysfsRoot = args[4];
+        String hueBaseUrl = args[5];
+        int mqttPort = Integer.parseInt(args[6]);
+        int castPort = Integer.parseInt(args[7]);
+        String tmpDir = args[8];
+
+        // 1. Official RFC 8032 Section 7.1 TEST 1 + small-order pubkey rejection + strict hex
+        byte[] rfcPub = Ed25519Verifier.hexToBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        byte[] rfcSig = Ed25519Verifier.hexToBytes(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                + "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        check(Ed25519Verifier.verify(rfcPub, new byte[0], rfcSig), "RFC 8032 vector #1 failed!");
+        byte[] smallOrderPub = Ed25519Verifier.hexToBytes("0100000000000000000000000000000000000000000000000000000000000000");
+        byte[] zeroSig = new byte[64];
+        zeroSig[0] = 1;
+        check(!Ed25519Verifier.verify(smallOrderPub, "anything".getBytes(StandardCharsets.UTF_8), zeroSig),
+                "Small-order public key must be rejected!");
+        boolean badHexRejected = false;
+        try { Ed25519Verifier.hexToBytes("+a"); } catch (IllegalArgumentException e) { badHexRejected = true; }
+        check(badHexRejected, "hexToBytes must reject '+a'");
+
+        // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 400);
+        check("0.4.0".equals(vm.version) && vm.versionCode == 400, "Verified manifest mismatch");
+        boolean downgradeBlocked = false;
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 401); } catch (SecurityException e) { downgradeBlocked = true; }
+        check(downgradeBlocked, "Downgrade manifest must be rejected");
+        boolean tamperedBlocked = false;
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.4.0", "9.9.9"), pubKeyHex, 400); } catch (SecurityException e) { tamperedBlocked = true; }
+        check(tamperedBlocked, "Tampered manifest must throw SecurityException");
+
+        // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
+        HardwareHal.BTHomeReading bt1 = HardwareHal.parseBTHomeV2(btHiRes);
+        check(bt1.temperatureC != null && Math.abs(bt1.temperatureC - 19.75) < 0.001, "HiRes temp mismatch");
+        HardwareHal.BTHomeReading bt2 = HardwareHal.parseBTHomeV2(btCompactBtn);
+        check(bt2.triggerBased && bt2.buttonEvent == 1 && Math.abs(bt2.temperatureC - 21.4) < 0.01, "Compact+button BTHome mismatch");
+
+        // 4. HearthConfig persistence (F33 hueCertPinSha256 + overtempLatched + corrupt failsafe F04)
+        File cfgDisk = new File(tmpDir, "cfg-roundtrip.json");
+        HearthConfig cSave = new HearthConfig();
+        cSave.hueBridgeIp = "192.168.1.20";
+        cSave.hueAppKey = "secret-hue-key";
+        cSave.hueCertPinSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        cSave.relayInverted = true;
+        cSave.overtempLatched = true;
+        check(cSave.saveAtomic(cfgDisk), "saveAtomic failed");
+        HearthConfig cLoad = HearthConfig.load(cfgDisk);
+        check(cSave.hueCertPinSha256.equals(cLoad.hueCertPinSha256), "F33: hueCertPinSha256 MUST survive disk roundtrip!");
+        check(cLoad.relayInverted && cLoad.overtempLatched && !cLoad.configCorrupt, "Safety fields lost on load");
+
+        File corruptDir = new File(tmpDir, "corrupt-inv");
+        corruptDir.mkdirs();
+        File invCfgFile = new File(corruptDir, "config.json");
+        HearthConfig invInit = new HearthConfig();
+        invInit.relayInverted = true;
+        check(invInit.saveAtomic(invCfgFile), "Initial inverted saveAtomic failed");
+        // Corrupt config.json while commissioning.json survives -> C1 MUST recover relayInverted=true!
+        Files.write(invCfgFile.toPath(), "{corrupt-json".getBytes(StandardCharsets.UTF_8));
+        HearthConfig cRecovered = HearthConfig.load(invCfgFile);
+        check(cRecovered.configCorrupt && cRecovered.polarityKnown && cRecovered.relayInverted,
+                "C1: Corrupt config must recover relayInverted=true from commissioning.json!");
+        check(!cRecovered.saveAtomic(invCfgFile), "Mythos H2: saveAtomic MUST refuse to overwrite corrupt config!");
+
+        // Corrupt config with NO commissioning.json -> polarityKnown MUST be false across 1st AND 2nd restarts (Pass-4 C1)!
+        File bareCorruptDir = new File(tmpDir, "corrupt-bare");
+        bareCorruptDir.mkdirs();
+        File corruptFile = new File(bareCorruptDir, "config.json");
+        Files.write(corruptFile.toPath(), "{not-valid-json".getBytes(StandardCharsets.UTF_8));
+        HearthConfig cCorrupt = HearthConfig.load(corruptFile);
+        check(cCorrupt.configCorrupt && !cCorrupt.polarityKnown && "off".equals(cCorrupt.mode),
+                "C1: corrupt config without commissioning backup must set polarityKnown=false!");
+        // 2nd restart after quarantine moved config.json -> config.corrupt.lock MUST keep fault active!
+        HearthConfig cCorrupt2 = HearthConfig.load(corruptFile);
+        check(cCorrupt2.configCorrupt && !cCorrupt2.polarityKnown && "off".equals(cCorrupt2.mode),
+                "Pass-4 C1: 2nd restart after corrupt config MUST stay in configCorrupt with polarityKnown=false!");
+        ThermostatEngine teCorrupt = new ThermostatEngine(cCorrupt2);
+        teCorrupt.updateSensor(ThermostatEngine.SRC_SHT3X, 10.0, 100L);
+        check(!teCorrupt.evaluate(100L, false, 600).relayOn, "Corrupt config must NEVER energize heating!");
+
+        // Pass-4 Mythos #2: Empty {} commissioning.json MUST be rejected (explicit boolean relayInverted required)!
+        File emptyCommDir = new File(tmpDir, "corrupt-empty-comm");
+        emptyCommDir.mkdirs();
+        Files.write(new File(emptyCommDir, "commissioning.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        File emptyCommCfg = new File(emptyCommDir, "config.json");
+        Files.write(emptyCommCfg.toPath(), "{broken".getBytes(StandardCharsets.UTF_8));
+        HearthConfig cEmptyComm = HearthConfig.load(emptyCommCfg);
+        check(cEmptyComm.configCorrupt && !cEmptyComm.polarityKnown,
+                "Pass-4 Mythos #2: empty {} commissioning.json must NOT set polarityKnown=true!");
+
+        // Pass-5 H1: If lock creation fails (read-only dir), corrupt config MUST stay unquarantined so restart #2 stays locked!
+        File roDir = new File(tmpDir, "corrupt-ro");
+        roDir.mkdirs();
+        File roCfg = new File(roDir, "config.json");
+        Files.write(roCfg.toPath(), "{bad-json".getBytes(StandardCharsets.UTF_8));
+        roDir.setWritable(false);
+        try {
+            HearthConfig r1 = HearthConfig.load(roCfg);
+            HearthConfig r2 = HearthConfig.load(roCfg);
+            check(r1.configCorrupt && !r1.polarityKnown && "off".equals(r1.mode), "Pass-5 H1: load 1 failed");
+            check(r2.configCorrupt && !r2.polarityKnown && "off".equals(r2.mode) && roCfg.exists(),
+                    "Pass-5 H1: load 2 MUST remain corrupt when lock write fails!");
+        } finally {
+            roDir.setWritable(true);
+        }
+
+        // Pass-5 H2: Divergent dual-file save (commissioning latched, main unlatched) MUST preserve overtemp latch!
+        File divDir = new File(tmpDir, "divergent-ot");
+        divDir.mkdirs();
+        File divCfg = new File(divDir, "config.json");
+        HearthConfig divBase = new HearthConfig();
+        divBase.relayInverted = true;
+        divBase.overtempLatched = false;
+        check(divBase.saveAtomic(divCfg), "divBase save failed");
+        // Simulate power loss after commissioning.json wrote overtempLatched=true, before config.json renamed!
+        Files.write(new File(divDir, "commissioning.json").toPath(),
+                "{\"relayInverted\":true,\"coolingInstalled\":false,\"overtempLatched\":true,\"overtempSources\":\"internal_sht3x\",\"maxRuntimeCooldownUntilWallSec\":0,\"continuousHeatStartWallSec\":0}"
+                        .getBytes(StandardCharsets.UTF_8));
+        HearthConfig divLoaded = HearthConfig.load(divCfg);
+        check(divLoaded.overtempLatched && "internal_sht3x".equals(divLoaded.overtempSources) && divLoaded.needsMigrationSave,
+                "Pass-5 H2: divergent commissioning overtemp latch MUST be preserved on load!");
+
+        // Pass-6 CRITICAL: "relayInverted":null in config.json MUST fault & preserve commissioning relayInverted=true!
+        File nullPolDir = new File(tmpDir, "null-polarity");
+        nullPolDir.mkdirs();
+        File nullPolCfg = new File(nullPolDir, "config.json");
+        HearthConfig npInit = new HearthConfig();
+        npInit.relayInverted = true;
+        check(npInit.saveAtomic(nullPolCfg), "npInit save failed");
+        Files.write(nullPolCfg.toPath(), "{\"relayInverted\":null,\"mode\":\"heat\"}".getBytes(StandardCharsets.UTF_8));
+        HearthConfig npLoaded = HearthConfig.load(nullPolCfg);
+        check(npLoaded.configCorrupt && npLoaded.polarityKnown && npLoaded.relayInverted && "off".equals(npLoaded.mode),
+                "Pass-6 CRITICAL: non-boolean relayInverted:null MUST fault and keep commissioning relayInverted=true!");
+
+        // 5. HardwareHal: verified write/readback AND honest actuatorFault on unwritable path
+        HardwareHal hal = new HardwareHal(sysfsRoot);
+        check(hal.setRelay0(true) && hal.getRelay0() && !hal.hasActuatorFault(), "Valid sysfs relay write failed");
+        check(hal.writeSafeOff(false) && !hal.getRelay0(), "writeSafeOff failed");
+        HardwareHal brokenHal = new HardwareHal("/nonexistent-hearth-sysfs-path");
+        check(!brokenHal.setRelay0(true) && !brokenHal.getRelay0() && brokenHal.hasActuatorFault(),
+                "Failed sysfs write must NOT cache relay=true and must set actuatorFault");
+
+        // 6. ThermostatEngine Pass-2 safety matrix (F02, F03, F06, F07, F08, F09, F14)
+        HearthConfig cfg = new HearthConfig();
+        cfg.preset = "manual";
+        cfg.targetC = 21.0;
+        cfg.coolingInstalled = false;
+        ThermostatEngine te = new ThermostatEngine(cfg);
+
+        // 6a. H8: Already-expired first observation MUST be rejected before setting hasEverReceivedSensor!
+        check(!te.updateSensor(ThermostatEngine.SRC_BLE, 18.0, 0L, 2000L), "H8: expired first obs must be rejected");
+        ThermostatEngine.Decision dInit = te.evaluate(0L, false, 600);
+        check(!dInit.relayOn && "initializing".equals(dInit.state), "Startup must not heat before first sensor read");
+        ThermostatEngine.Decision dGraceDone = te.evaluate(65L, false, 601);
+        check("failsafe".equals(dGraceDone.state), "F07: initialization must be bounded after 60s");
+
+        // 6b. Cool mode blocked on heating-only panel; NaN rejected
+        check(!te.setMode("cool"), "cool must be rejected when coolingInstalled=false");
+        check(!te.updateSensor(ThermostatEngine.SRC_SHT3X, Double.NaN, 100L), "NaN sensor must be rejected");
+        check(!te.setTarget(Double.NaN), "NaN target must be rejected");
+
+        // 6c. F03 + C2: SHT3x=35C vetoes BLE=17C AND stays latched even if ONLY SHT3x expires while BLE=17C stays fresh!
+        te.updateSensor(ThermostatEngine.SRC_BLE, 17.0, 200L, 200L);
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 35.0, 200L, 200L);
+        ThermostatEngine.Decision dVeto = te.evaluate(200L, false, 600);
+        check(!dVeto.relayOn && "overtemp_cutoff".equals(dVeto.state) && dVeto.overtempLatched && dVeto.sensorDisagreement,
+                "F03: SHT3x 35C must veto BLE 17C and latch overtemp!");
+
+        // Asymmetric expiration: at t=550s, SHT3x expired (>300s) while BLE (timeout 900s) is STILL fresh at 17C!
+        ThermostatEngine.Decision dAsym = te.evaluate(550L, false, 606);
+        check(!dAsym.relayOn && "overtemp_cutoff".equals(dAsym.state) && dAsym.overtempLatched,
+                "C2: overtemp latch MUST NOT clear when triggering SHT3x expires while cold BLE stays fresh!");
+
+        // 6d. F02 Latched overtemp MUST stay OFF even after all sensors expire (>1500s later)!
+        ThermostatEngine.Decision dExpiredHot = te.evaluate(1500L, false, 620);
+        check(!dExpiredHot.relayOn && "overtemp_cutoff".equals(dExpiredHot.state) && dExpiredHot.overtempLatched,
+                "F02: latched overtemp must NOT re-enable failsafe heat after sensor expiry!");
+
+        // Latched overtemp clears ONLY once triggering SHT3x itself drops <= 30.0C!
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 29.5, 1600L, 1600L);
+        ThermostatEngine.Decision dCooled = te.evaluate(1600L, false, 622);
+        check(!dCooled.overtempLatched, "Latched overtemp should clear once triggering SHT3x drops below 30.0C");
+
+        // 6d2. Pass-4 H2 + Mythos #7: Hot BLE sensor MAC A replaced by cold BLE sensor MAC B MUST NOT clear latch;
+        //      manual reset requires fresh cool SHT3x!
+        te.updateSensor(ThermostatEngine.SRC_BLE, 34.0, 1620L, 1620L, "ble:AA:AA:AA:AA:AA:AA");
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 22.0, 1620L, 1620L);
+        ThermostatEngine.Decision dBleHot = te.evaluate(1620L, false, 623);
+        check(dBleHot.overtempLatched && !dBleHot.relayOn, "Hot BLE MAC A must latch overtemp");
+        // Rebind to cold replacement MAC B
+        te.clearSensor(ThermostatEngine.SRC_BLE);
+        te.updateSensor(ThermostatEngine.SRC_BLE, 20.0, 1630L, 1630L, "ble:BB:BB:BB:BB:BB:BB");
+        ThermostatEngine.Decision dBleRebind = te.evaluate(1630L, false, 623);
+        check(dBleRebind.overtempLatched && !dBleRebind.relayOn,
+                "Pass-4 H2: rebinding cold BLE MAC B MUST NOT clear hot BLE MAC A overtemp latch!");
+        // Manual reset rejected if SHT3x expired, accepted once SHT3x fresh & cool!
+        check(!te.resetOvertempManual(2500L), "Mythos #7: resetOvertempManual must fail when SHT3x stale");
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 21.0, 2500L, 2500L);
+        check(te.resetOvertempManual(2500L), "Mythos #7: resetOvertempManual must succeed when SHT3x fresh & cool");
+        check(!te.evaluate(2500L, false, 630).overtempLatched, "Overtemp latch should be cleared after manual reset");
+
+        // 6d3. Pass-4 H3: OFF-mode frost enforces maxContinuousHeatSec AND persists cooldown across restart!
+        HearthConfig frostCfg = new HearthConfig();
+        frostCfg.mode = "off";
+        frostCfg.maxContinuousHeatSec = 3600;
+        ThermostatEngine teFrost = new ThermostatEngine(frostCfg);
+        teFrost.updateSensor(ThermostatEngine.SRC_SHT3X, 5.0, 100L, 100L);
+        ThermostatEngine.Decision df1 = teFrost.evaluate(100L, false, 600);
+        check(df1.relayOn && "frost_protect".equals(df1.state), "OFF-mode frost should start heating at 5C");
+        teFrost.confirmRelayState(true, 100L);
+        teFrost.updateSensor(ThermostatEngine.SRC_SHT3X, 5.0, 3800L, 3800L);
+        ThermostatEngine.Decision df2 = teFrost.evaluate(3800L, false, 660);
+        check(!df2.relayOn && "max_runtime_pause".equals(df2.state) && frostCfg.maxRuntimeCooldownUntilWallSec > 0L,
+                "Pass-4 H3: OFF-mode frost must trigger max_runtime_pause after maxContinuousHeatSec!");
+        // Simulate process restart with same persisted config -> cooldown MUST still hold!
+        ThermostatEngine teFrostRestart = new ThermostatEngine(frostCfg);
+        teFrostRestart.updateSensor(ThermostatEngine.SRC_SHT3X, 5.0, 50L, 50L);
+        ThermostatEngine.Decision df3 = teFrostRestart.evaluate(50L, false, 661);
+        check(!df3.relayOn && "max_runtime_pause".equals(df3.state),
+                "Pass-4 H3: max_runtime_pause cooldown MUST survive service restart!");
+
+        // 6d4. Pass-5 H3: Continuous heating duration before cutoff MUST survive service restart!
+        HearthConfig contCfg = new HearthConfig();
+        contCfg.mode = "off";
+        contCfg.maxContinuousHeatSec = 600;
+        contCfg.continuousHeatStartWallSec = (System.currentTimeMillis() / 1000L) - 599L;
+        ThermostatEngine teContRestart = new ThermostatEngine(contCfg);
+        teContRestart.confirmInitialPhysicalRelayState(true, 100L);
+        teContRestart.updateSensor(ThermostatEngine.SRC_SHT3X, 5.0, 101L, 101L);
+        ThermostatEngine.Decision dCont = teContRestart.evaluate(101L, false, 662);
+        check(!dCont.relayOn && "max_runtime_pause".equals(dCont.state),
+                "Pass-5 H3: restart at 599s while relay physically ON MUST trigger max_runtime_pause at 600s!");
+
+        // 6d5. Pass-6 H3: Even if onCreate initial relay read returned null, first confirmRelayState(true) honors persisted start!
+        HearthConfig contNullInitCfg = new HearthConfig();
+        contNullInitCfg.mode = "off";
+        contNullInitCfg.maxContinuousHeatSec = 600;
+        contNullInitCfg.continuousHeatStartWallSec = (System.currentTimeMillis() / 1000L) - 599L;
+        ThermostatEngine teNullInit = new ThermostatEngine(contNullInitCfg);
+        teNullInit.confirmRelayState(true, 100L);
+        teNullInit.updateSensor(ThermostatEngine.SRC_SHT3X, 5.0, 101L, 101L);
+        ThermostatEngine.Decision dNullInit = teNullInit.evaluate(101L, false, 662);
+        check(!dNullInit.relayOn && "max_runtime_pause".equals(dNullInit.state),
+                "Pass-6 H3: failed startup readback MUST NOT reset persisted continuousHeatStartWallSec!");
+
+        // 6e. H5 & F08: Frost protection overrides min-off AND has +0.5C reset hysteresis (zero 7.0/7.1 chatter!)
+        te.confirmRelayState(true, 2700L);
+        te.confirmRelayState(false, 2750L);
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 6.8, 2800L, 2800L);
+        ThermostatEngine.Decision dFrost = te.evaluate(2800L, false, 625);
+        check(dFrost.relayOn && "frost_protect".equals(dFrost.state), "F08: frost_protect must override min-off");
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 7.1, 2810L, 2810L);
+        ThermostatEngine.Decision dFrostHold = te.evaluate(2810L, false, 625);
+        check(dFrostHold.relayOn && "frost_protect".equals(dFrostHold.state), "H5: frost must stay latched at 7.1C!");
+        te.updateSensor(ThermostatEngine.SRC_SHT3X, 7.6, 2820L, 2820L);
+        ThermostatEngine.Decision dFrostRel = te.evaluate(2820L, false, 625);
+        check(!"frost_protect".equals(dFrostRel.state), "H5: frost should release above 7.5C");
+
+        // 6e2. M1: Pressing -0.5C during boost (at 23.0C) sets target to 22.5C manual (NOT 24.5C!)
+        te.setTarget(21.0);
+        te.setPreset("boost", 2850L);
+        ThermostatEngine.Decision dBoost = te.evaluate(2850L, false, 626);
+        check(Math.abs(dBoost.activeTargetC - 23.0) < 0.01, "Boost should target 23.0C");
+        te.deltaEffectiveTarget(-0.5);
+        ThermostatEngine.Decision dBoostDown = te.evaluate(2855L, false, 626);
+        check(Math.abs(dBoostDown.activeTargetC - 22.5) < 0.01 && "manual".equals(cfg.preset),
+                "M1: -0.5C from 23.0C boost must become 22.5C manual, got " + dBoostDown.activeTargetC);
+
+        // 6f. F78/M16 FULL 24-HOUR WINTER SOAK directly on production Java ThermostatEngine!
+        HearthConfig soakCfg = new HearthConfig();
+        soakCfg.preset = "schedule";
+        soakCfg.mode = "heat";
+        ThermostatEngine soakTe = new ThermostatEngine(soakCfg);
+        double roomTemp = 19.5;
+        boolean physRelay = false;
+        int switchCount = 0;
+        long lastSw = -999L;
+        for (int min = 0; min < 1440; min++) {
+            long mono = 10_000L + min * 60L;
+            // Friday -> Saturday crossover around minute 1380..1439
+            int dow = (min < 1380) ? Calendar.FRIDAY : Calendar.SATURDAY;
+            int tod = min % 1440;
+            // Simulate open window at minute 600..615
+            double loss = (min >= 600 && min <= 615) ? 0.20 : 0.015;
+            double gain = physRelay ? 0.06 : 0.0;
+            roomTemp += gain - loss;
+            soakTe.updateSensor(ThermostatEngine.SRC_SHT3X, roomTemp, mono);
+            ThermostatEngine.Decision dec = soakTe.evaluate(mono, dow, tod);
+            if (dec.relayOn != physRelay) {
+                if (lastSw >= 0 && !"frost_protect".equals(dec.state)) {
+                    check((mono - lastSw) >= 120L, "24h Java soak violated 120s min-cycle at min=" + min);
+                }
+                physRelay = dec.relayOn;
+                lastSw = mono;
+                switchCount++;
+                soakTe.confirmRelayState(physRelay, mono);
+            }
+            check(roomTemp >= 14.0 && roomTemp <= 25.0, "24h Java soak temp out of bounds: " + roomTemp);
+        }
+        check(switchCount > 0 && switchCount < 120, "24h Java soak switchCount unreasonable: " + switchCount);
+
+        // 7. LIVE HueBridgeClient <-> Python MockHueBridge + LIVE SSE push update!
+        HueBridgeClient hue = new HueBridgeClient(hueBaseUrl, "");
+        String pairedKey = hue.pairWithBridge();
+        check(pairedKey != null && pairedKey.length() == 40, "Hue pair failed");
+        hue.refreshResources(null);
+        check(hue.getLightsSnapshot().size() == 4 && hue.getGroupsSnapshot().size() >= 2, "Hue resources mismatch");
+
+        final CountDownLatch sseLatch = new CountDownLatch(1);
+        hue.startEventStream(new HueBridgeClient.Listener() {
+            @Override
+            public void onHueStateUpdated(java.util.List<HueBridgeClient.GroupState> g,
+                                          java.util.List<HueBridgeClient.LightState> l,
+                                          java.util.List<HueBridgeClient.SceneState> s) {
+                for (HueBridgeClient.LightState ls : l) {
+                    if ("light-bed-left".equals(ls.id) && Math.abs(ls.brightness - 5.0f) < 0.5f) {
+                        sseLatch.countDown();
+                    }
+                }
+            }
+        });
+        Thread.sleep(300);
+        hue.recallScene("scene-nightlight");
+        check(sseLatch.await(4, TimeUnit.SECONDS), "Timed out waiting for LIVE Hue SSE push update!");
+        hue.stopEventStream();
+
+        // 8. LIVE LocalApiServer: public /api/health, Bearer auth on GET /api/state & /api/config + POST,
+        //    exact application/json, strict Origin, UTF-8 "Küche", redacted config
+        cfg.hueAppKey = "SUPER_SECRET_HUE_KEY";
+        cfg.mqttPassword = "SUPER_SECRET_MQTT_PW";
+        LocalApiServer api = new LocalApiServer(0, new LocalApiServer.Handler() {
+            public String getApiToken() { return cfg.apiToken; }
+            public JSONObject getHealthJson() { return new JSONObject().put("ok", true).put("ready", true); }
+            public JSONObject getStateJson() { return new JSONObject().put("room", cfg.roomName); }
+            public JSONObject getRedactedConfigJson() { return cfg.toPublicRedactedJson(); }
+            public boolean onUpdateConfig(JSONObject p) { cfg.roomName = p.optString("roomName", cfg.roomName); return true; }
+            public String onPairHue(String ip) { return "demo"; }
+            public boolean onApplyThermostatPatch(JSONObject p) { return !p.has("mode") || "heat".equals(p.optString("mode")); }
+            public boolean onExternalTemp(double t) { return true; }
+            public boolean onMediaCommand(JSONObject cmd) { return "play_pause".equals(cmd.optString("action", "")); }
+        });
+        api.start();
+        try {
+            String base = "http://127.0.0.1:" + api.getBoundPort();
+            // Public minimal /api/health returns 200
+            check(httpGetCode(base + "/api/health", null) == 200, "/api/health must be 200");
+            // F47: Unauthenticated GET /api/state and /api/config MUST return 401!
+            check(httpGetCode(base + "/api/state", null) == 401, "Unauthenticated GET /api/state must be 401");
+            check(httpGetCode(base + "/api/config", null) == 401, "Unauthenticated GET /api/config must be 401");
+            // Authenticated GET /api/config must NEVER leak secrets
+            String redCfg = httpGet(base + "/api/config", "Bearer " + cfg.apiToken);
+            check(!redCfg.contains("SUPER_SECRET") && !redCfg.contains(cfg.apiToken), "Secret leaked in GET /api/config!");
+            // Unauthenticated POST must return 401
+            check(httpPostCode(base + "/api/config", "{\"roomName\":\"Hack\"}", null, "application/json", null) == 401,
+                    "Unauthenticated POST must return 401");
+            // Non-JSON / prefix-spoof Content-Type must return 415
+            check(httpPostCode(base + "/api/config", "{}", "Bearer " + cfg.apiToken, "application/json-evil", null) == 415,
+                    "Prefix-spoof CT must return 415");
+            // Cross-site / spoofed suffix Origin must return 403
+            check(httpPostCode(base + "/api/config", "{}", "Bearer " + cfg.apiToken, "application/json", "https://evil.example") == 403,
+                    "Cross-origin POST must return 403");
+            check(httpPostCode(base + "/api/media", "{\"action\":\"play_pause\"}", "Bearer " + cfg.apiToken, "application/json",
+                    "https://evil.com://127.0.0.1:" + api.getBoundPort()) == 403,
+                    "Spoofed Origin suffix must return 403");
+            // Authenticated UTF-8 multibyte "Küche" POST must succeed 200!
+            check(httpPostCode(base + "/api/config", "{\"roomName\":\"Küche\"}", "Bearer " + cfg.apiToken, "application/json; charset=utf-8", null) == 200,
+                    "Authenticated UTF-8 Küche POST must return 200");
+            check("Küche".equals(cfg.roomName), "UTF-8 roomName mismatch: " + cfg.roomName);
+            // Media endpoint requires Bearer auth and returns 409 when unavailable
+            check(httpPostCode(base + "/api/media", "{\"action\":\"play_pause\"}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated /api/media play_pause must return 200");
+            check(httpPostCode(base + "/api/media", "{\"action\":\"evil\"}", "Bearer " + cfg.apiToken, "application/json", null) == 409,
+                    "Unavailable /api/media action must return 409");
+        } finally {
+            api.stop();
+        }
+
+        // 9. LIVE MqttLocalClient <-> Python Mock MQTT 3.1.1 TCP Broker (with retained flag!)
+        final CountDownLatch cmdLatch = new CountDownLatch(1);
+        final AtomicReference<String> receivedCmd = new AtomicReference<>("");
+        final AtomicBoolean sawNonRetained = new AtomicBoolean(false);
+        MqttLocalClient mqtt = new MqttLocalClient("127.0.0.1", mqttPort, "hearth_java_test", "", "",
+                new MqttLocalClient.MessageListener() {
+                    @Override
+                    public void onMessage(String topic, String payload, boolean retained) {
+                        if (topic.endsWith("/set_target")) {
+                            receivedCmd.set(payload);
+                            if (!retained) sawNonRetained.set(true);
+                            cmdLatch.countDown();
+                        }
+                    }
+                });
+        mqtt.connect();
+        mqtt.publishHomeAssistantDiscovery("hearth_java_test", "Küche \"Quote\"", false);
+        check(cmdLatch.await(5, TimeUnit.SECONDS), "Timed out waiting for MQTT set_target command");
+        check("22.5".equals(receivedCmd.get()) && sawNonRetained.get(), "Unexpected MQTT set_target payload/retain");
+        mqtt.close();
+
+        // 10. LIVE CastClient <-> Python TLSv1.2 MockCastSpeakerServer (Google Home + YouTube Music)
+        boolean castRejectedPublic = false;
+        try { new CastClient("Bad", "8.8.8.8", 8009); } catch (IllegalArgumentException expected) { castRejectedPublic = true; }
+        check(castRejectedPublic, "CastClient must reject non-LAN public IPv4");
+        boolean rejectedOversize = false;
+        try {
+            CastClient.readFrame(new java.io.ByteArrayInputStream(new byte[]{0x00, 0x02, 0x00, 0x00}));
+        } catch (java.io.IOException expected) { rejectedOversize = true; }
+        check(rejectedOversize, "CastClient must reject frames > 64 KB");
+        // F31: Reject fieldNum 0 protobuf
+        boolean rejectedBadProto = false;
+        try { CastClient.decodeCastMessage(new byte[]{0x00, 0x01}); } catch (java.io.IOException expected) { rejectedBadProto = true; }
+        check(rejectedBadProto, "CastClient must reject protobuf fieldNum=0");
+
+        final CountDownLatch castReady = new CountDownLatch(1);
+        final CountDownLatch castPaused = new CountDownLatch(1);
+        final CountDownLatch castNextTrack = new CountDownLatch(1);
+        final CountDownLatch castVolMuted = new CountDownLatch(1);
+        CastClient cast = new CastClient("Bedroom Nest Audio", "127.0.0.1", castPort);
+        cast.start(new CastClient.Listener() {
+            @Override
+            public void onMediaUpdated(CastClient.MediaSnapshot snap) {
+                if (snap.connected && "YouTube Music".equals(snap.appName) && "Midnight City".equals(snap.title)
+                        && "PLAYING".equals(snap.playerState)) {
+                    castReady.countDown();
+                }
+                if ("PAUSED".equals(snap.playerState)) castPaused.countDown();
+                if ("Nights".equals(snap.title) && "Frank Ocean".equals(snap.artist)) castNextTrack.countDown();
+                if (Math.abs(snap.volumeLevel - 0.72f) < 0.02f && snap.muted) castVolMuted.countDown();
+            }
+        });
+        try {
+            check(castReady.await(5, TimeUnit.SECONDS), "Timed out waiting for live Cast YouTube Music status");
+            check(cast.submitPlayPauseAsync(), "Cast pause command failed");
+            check(castPaused.await(4, TimeUnit.SECONDS), "Timed out waiting for Cast PAUSED push");
+            check(cast.submitNextAsync(), "Cast nextTrack command failed");
+            check(castNextTrack.await(4, TimeUnit.SECONDS), "Timed out waiting for Cast next track (Nights)");
+            check(cast.submitVolumeAsync(0.72f), "Cast setVolume failed");
+            check(cast.submitToggleMuteAsync(), "Cast toggleMute failed");
+            check(castVolMuted.await(4, TimeUnit.SECONDS), "Timed out waiting for Cast volume+mute update");
+            check(cast.submitStopAsync(), "Cast stopMedia failed");
+            Thread.sleep(250);
+        } finally {
+            cast.stop();
+        }
+
+        System.out.println("ALL_JAVA_TESTS_PASSED");
+    }
+
+    private static int httpGetCode(String url, String auth) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(3000);
+        if (auth != null) c.setRequestProperty("Authorization", auth);
+        int code = c.getResponseCode();
+        c.disconnect();
+        return code;
+    }
+
+    private static String httpGet(String url, String auth) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(3000);
+        if (auth != null) c.setRequestProperty("Authorization", auth);
+        check(c.getResponseCode() == 200, "Expected HTTP 200 for " + url);
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String l;
+            while ((l = br.readLine()) != null) sb.append(l);
+            return sb.toString();
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static int httpPostCode(String url, String body, String auth, String ct, String origin) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(3000);
+        if (auth != null) c.setRequestProperty("Authorization", auth);
+        if (ct != null) c.setRequestProperty("Content-Type", ct);
+        if (origin != null) c.setRequestProperty("Origin", origin);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        c.disconnect();
+        return code;
+    }
+}

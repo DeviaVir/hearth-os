@@ -1,0 +1,1463 @@
+package org.hearthos.panel;
+
+import android.app.Notification;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInstaller;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.os.Binder;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Authoritative foreground supervisor service owning ALL heating control, HAL, BLE, NSD,
+ * Philips Hue v2, Google Cast v2, MQTT, LAN API, and Signed OTA lifecycles.
+ *
+ * Pass-3 safety guarantees:
+ *   - Never writes relay pin when configCorrupt && !polarityKnown (C1: prevents energizing inverted valve!).
+ *   - Every tick path (periodic, BLE, UI, MQTT, API) routes through runControlTickGuarded() with
+ *     Throwable catch, emergency safe OFF, and atomic HardwareHal.setRelay0Atomic() confirmation (H3/H10).
+ *   - onDestroy() stops producers, drains controlExec, and writes verified safe OFF (H2).
+ *   - Overtemperature persistence retries until saveAtomic() succeeds and acknowledges generation (H1).
+ *   - Dedicated single-thread mqttPubExec (zero DiscardOldestPolicy publishBusy wedge M13/M6).
+ *   - Deletes stale boot_healthy on startup and reports monotonic tick_age_sec in /api/health (C3).
+ *   - Safe OFF before PackageInstaller.commit() + ACTION_OTA_INSTALL_RESULT confirmation flow (H19).
+ *   - Monotonic UiSnapshot sequence + defensive unmodifiable list copies (M5).
+ */
+public final class ThermostatService extends Service implements SensorEventListener {
+    private static final int NOTIF_ID = 1001;
+    private static final long OTA_SAFE_OFF_WINDOW_MS = 180_000L;
+    private static volatile ThermostatService activeInstance;
+
+    public interface UiListener {
+        void onSnapshot(UiSnapshot snapshot);
+    }
+
+    /** Immutable snapshot safe to hand directly to PanelView on the Android UI thread. */
+    public static final class UiSnapshot {
+        public final long seq;
+        public final String roomName;
+        public final String mode;
+        public final String preset;
+        public final ThermostatEngine.Decision decision;
+        public final double sht3xRawC;
+        public final double sht3xCompC;
+        public final double humidityPct;
+        public final float ambientLux;
+        public final double cpuTempC;
+        public final boolean nightSleep;
+        public final boolean actuatorFault;
+        public final boolean configCorrupt;
+        public final String localIp;
+        public final String apiTokenFull;
+        public final String otaStatus;
+        public final boolean otaUpdateReady;
+        public final String discoveredHueIp;
+        public final boolean huePaired;
+        public final String huePrimaryGroupId;
+        public final String huePairStatus;
+        public final String boundBleMac;
+        public final String bleLastError;
+        public final List<HueBridgeClient.GroupState> hueGroups;
+        public final List<HueBridgeClient.LightState> hueLights;
+        public final List<HueBridgeClient.SceneState> hueScenes;
+        public final List<BleBthomeScanner.DiscoveredSensor> bleSensors;
+        public final CastClient.MediaSnapshot mediaSnap;
+        public final List<CastClient.SpeakerInfo> castSpeakers;
+        public final String castPresets;
+
+        public UiSnapshot(
+                long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
+                double sht3xRawC, double sht3xCompC, double humidityPct, float ambientLux,
+                double cpuTempC, boolean nightSleep, boolean actuatorFault, boolean configCorrupt,
+                String localIp, String apiTokenFull, String otaStatus, boolean otaUpdateReady,
+                String discoveredHueIp, boolean huePaired, String huePrimaryGroupId, String huePairStatus,
+                String boundBleMac, String bleLastError,
+                List<HueBridgeClient.GroupState> hueGroups,
+                List<HueBridgeClient.LightState> hueLights,
+                List<HueBridgeClient.SceneState> hueScenes,
+                List<BleBthomeScanner.DiscoveredSensor> bleSensors,
+                CastClient.MediaSnapshot mediaSnap,
+                List<CastClient.SpeakerInfo> castSpeakers,
+                String castPresets) {
+            this.seq = seq;
+            this.roomName = roomName;
+            this.mode = mode;
+            this.preset = preset;
+            this.decision = decision;
+            this.sht3xRawC = sht3xRawC;
+            this.sht3xCompC = sht3xCompC;
+            this.humidityPct = humidityPct;
+            this.ambientLux = ambientLux;
+            this.cpuTempC = cpuTempC;
+            this.nightSleep = nightSleep;
+            this.actuatorFault = actuatorFault;
+            this.configCorrupt = configCorrupt;
+            this.localIp = localIp;
+            this.apiTokenFull = apiTokenFull;
+            this.otaStatus = otaStatus;
+            this.otaUpdateReady = otaUpdateReady;
+            this.discoveredHueIp = discoveredHueIp;
+            this.huePaired = huePaired;
+            this.huePrimaryGroupId = huePrimaryGroupId;
+            this.huePairStatus = huePairStatus;
+            this.boundBleMac = boundBleMac;
+            this.bleLastError = bleLastError;
+            this.hueGroups = Collections.unmodifiableList(new ArrayList<>(hueGroups));
+            this.hueLights = Collections.unmodifiableList(new ArrayList<>(hueLights));
+            this.hueScenes = Collections.unmodifiableList(new ArrayList<>(hueScenes));
+            this.bleSensors = Collections.unmodifiableList(new ArrayList<>(bleSensors));
+            this.mediaSnap = mediaSnap;
+            this.castSpeakers = Collections.unmodifiableList(new ArrayList<>(castSpeakers));
+            this.castPresets = castPresets;
+        }
+    }
+
+    public final class LocalBinder extends Binder {
+        public ThermostatService getService() { return ThermostatService.this; }
+    }
+
+    private final IBinder binder = new LocalBinder();
+    private PowerManager.WakeLock wakeLock;
+    private SensorManager sensorManager;
+
+    private File cfgFile;
+    private HearthConfig cfg;
+    private HardwareHal hal;
+    private ThermostatEngine thermostat;
+    private BleBthomeScanner bleScanner;
+    private SharedNsdCoordinator nsdCoordinator;
+    private LocalApiServer apiServer;
+    private OtaManager otaManager;
+
+    private volatile HueBridgeClient hueClient;
+    private volatile CastClient castClient;
+    private volatile MqttLocalClient mqttClient;
+    private volatile UiListener uiListener;
+
+    // Dedicated executors (separate MQTT publisher so DiscardOldestPolicy NEVER drops publishBusy finally!)
+    private final ScheduledExecutorService controlExec = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService opsExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService mqttPubExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService netExec = new ThreadPoolExecutor(
+            2, 4, 30L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(32),
+            new ThreadPoolExecutor.AbortPolicy());
+
+    private final AtomicLong controlTicks = new AtomicLong(0L);
+    private final AtomicLong lastGoodTickMonoMs = new AtomicLong(0L);
+    private final AtomicLong snapshotSeq = new AtomicLong(1L);
+    private final AtomicInteger huePairGen = new AtomicInteger(0);
+    private final AtomicInteger mqttGen = new AtomicInteger(0);
+    private final AtomicBoolean otaInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean overtempSaveInFlight = new AtomicBoolean(false);
+    private final AtomicReference<OtaManager.VerifiedManifest> pendingOtaManifest = new AtomicReference<>(null);
+    private final AtomicReference<UiSnapshot> lastSnapshot = new AtomicReference<>(null);
+
+    private volatile boolean controlLoopFault = false;
+    private volatile boolean commandVerifyFault = false;
+    private volatile boolean maintenanceSafeOff = false;
+    private volatile long otaPendingUntilMonoMs = 0L;
+    private volatile int activeOtaSessionId = -1;
+    private volatile double lastShtRaw = Double.NaN;
+    private volatile double lastShtComp = Double.NaN;
+    private volatile double lastHumidity = Double.NaN;
+    private volatile float lastLux = 100.0f;
+    private volatile double lastCpuC = Double.NaN;
+    private volatile String cachedLocalIp = "127.0.0.1";
+    private volatile boolean sleeping = false;
+    private volatile boolean healthConfirmed = false;
+    private volatile boolean stopped = false;
+    private volatile long lastInteractionMonoMs = SystemClock.elapsedRealtime();
+    private volatile String discoveredHueIp = "";
+    private volatile String huePairStatus = "Tap after pressing Hue Bridge link button";
+    private volatile String otaStatus = "v" + OtaManager.CURRENT_VERSION + " · Tap to Check";
+    private volatile List<HueBridgeClient.GroupState> lastHueGroups = Collections.emptyList();
+    private volatile List<HueBridgeClient.LightState> lastHueLights = Collections.emptyList();
+    private volatile List<HueBridgeClient.SceneState> lastHueScenes = Collections.emptyList();
+    private volatile List<CastClient.SpeakerInfo> lastCastSpeakers = Collections.emptyList();
+    private volatile CastClient.MediaSnapshot lastMediaSnap =
+            CastClient.MediaSnapshot.disconnected("No Speaker", "", 8009);
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        activeInstance = this;
+        // C3 / Mythos H3: Delete stale boot_healthy marker on every fresh service start!
+        try { new File(getFilesDir(), "boot_healthy").delete(); } catch (Exception ignored) {}
+
+        try {
+            Notification.Builder nb = new Notification.Builder(this)
+                    .setContentTitle("HearthOS Thermostat")
+                    .setContentText("Local heating supervision active (v" + OtaManager.CURRENT_VERSION + ")")
+                    .setSmallIcon(android.R.drawable.ic_menu_compass)
+                    .setOngoing(true);
+            startForeground(NOTIF_ID, nb.build());
+        } catch (Exception ignored) {
+        }
+
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hearthos:thermostat");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+
+        cfgFile = new File(getFilesDir(), "config.json");
+        cfg = HearthConfig.load(cfgFile);
+        if (cfg.needsMigrationSave && !cfg.configCorrupt) {
+            cfg.saveAtomic(cfgFile);
+        }
+        hal = new HardwareHal();
+        thermostat = new ThermostatEngine(cfg);
+        otaManager = new OtaManager(cfg, getFilesDir());
+        lastMediaSnap = CastClient.MediaSnapshot.disconnected(cfg.castSpeakerName, cfg.castHost, cfg.castPort);
+
+        Boolean initPhys = hal.readRelay0Confirmed();
+        if (initPhys != null && cfg.polarityKnown) {
+            thermostat.confirmInitialPhysicalRelayState(cfg.relayInverted ? !initPhys : initPhys, monotonicSec());
+        }
+
+        // Emergency safe-OFF crash handler (respects polarityKnown so corrupt inverted relay isn't energized!)
+        final Thread.UncaughtExceptionHandler prevUeh = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    if (hal != null && cfg != null && cfg.polarityKnown) {
+                        hal.writeSafeOff(cfg.relayInverted);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (prevUeh != null) prevUeh.uncaughtException(t, e);
+            }
+        });
+
+        sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+        if (sensorManager != null) {
+            Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (light != null) {
+                sensorManager.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL);
+            }
+        }
+
+        bleScanner = new BleBthomeScanner(this, new BleBthomeScanner.Listener() {
+            @Override
+            public void onBluHtReading(
+                    final BleBthomeScanner.DiscoveredSensor sensor,
+                    final boolean isBoundSensor,
+                    final int bindingGen) {
+                if (stopped) return;
+                if (isBoundSensor) {
+                    safeControlExecute(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (bindingGen != bleScanner.getBindingGeneration()) return;
+                            if (!sensor.mac.equalsIgnoreCase(cfg.bleSensorMac)) return;
+                            if (thermostat.updateSensor(ThermostatEngine.SRC_BLE, sensor.temperatureC,
+                                    sensor.lastSeenMonoSec, monotonicSec(), "ble:" + sensor.mac)) {
+                                lastHumidity = sensor.humidityPct;
+                                runControlTickGuarded();
+                            }
+                        }
+                    });
+                } else {
+                    publishUiSnapshot();
+                }
+            }
+        });
+        bleScanner.setBoundMac(cfg.bleSensorMac);
+        bleScanner.start();
+
+        nsdCoordinator = new SharedNsdCoordinator(this);
+        nsdCoordinator.start(new SharedNsdCoordinator.Listener() {
+            @Override
+            public void onHueBridgeDiscovered(String ipAddress, String serviceName) {
+                discoveredHueIp = ipAddress;
+                publishUiSnapshot();
+            }
+
+            @Override
+            public void onCastSpeakersUpdated(final List<CastClient.SpeakerInfo> speakers) {
+                lastCastSpeakers = speakers;
+                // M18: Reconcile dynamic Speaker Group ports strictly by stableId (fallback name only if unset)
+                if (!cfg.castHost.isEmpty()) {
+                    for (final CastClient.SpeakerInfo sp : speakers) {
+                        boolean match = (!cfg.castStableId.isEmpty() && cfg.castStableId.equals(sp.stableId))
+                                || (cfg.castStableId.isEmpty() && !cfg.castSpeakerName.isEmpty()
+                                    && sp.name.equalsIgnoreCase(cfg.castSpeakerName));
+                        if (match && (!sp.host.equals(cfg.castHost) || sp.port != cfg.castPort)) {
+                            opsExec.execute(new Runnable() {
+                                @Override public void run() {
+                                    if (cfg.castHost.isEmpty()) return;
+                                    cfg.castHost = sp.host;
+                                    cfg.castPort = sp.port;
+                                    cfg.castStableId = sp.stableId;
+                                    cfg.saveAtomic(cfgFile);
+                                    reinitCastClient();
+                                }
+                            });
+                            break;
+                        }
+                    }
+                }
+                publishUiSnapshot();
+            }
+        });
+
+        opsExec.execute(new Runnable() {
+            @Override
+            public void run() {
+                cachedLocalIp = computeLocalIp();
+                reinitHueClient();
+                reinitMqttClient();
+                reinitCastClient();
+            }
+        });
+
+        apiServer = new LocalApiServer(8021, buildApiHandler());
+        try { apiServer.start(); } catch (Exception ignored) {}
+
+        hal.setBacklight(cfg.activeBrightness);
+
+        controlExec.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                runControlTickGuarded();
+            }
+        }, 0, 5, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return binder;
+    }
+
+    public void setUiListener(UiListener listener) {
+        this.uiListener = listener;
+        UiSnapshot snap = lastSnapshot.get();
+        if (listener != null && snap != null) {
+            listener.onSnapshot(snap);
+        }
+    }
+
+    /** M9: Remove UI listener strictly by identity so an old Activity never clears a new one! */
+    public void clearUiListener(UiListener expected) {
+        if (this.uiListener == expected) {
+            this.uiListener = null;
+        }
+    }
+
+    public void restartBleScan() {
+        if (bleScanner != null && !stopped) {
+            bleScanner.stop();
+            bleScanner.start();
+        }
+    }
+
+    public void reportOtaInstallStatus(String msg) {
+        otaStatus = msg;
+        otaInFlight.set(false);
+        publishUiSnapshot();
+    }
+
+    /** Private non-exported PackageInstaller result handler (validates active sessionId!). */
+    public static void handlePrivateOtaResult(Context ctx, int sessionId, int status, String msg, Intent confirm) {
+        ThermostatService svc = activeInstance;
+        if (svc == null || sessionId < 0 || sessionId != svc.activeOtaSessionId) return;
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            if (confirm != null) {
+                try {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(confirm);
+                    svc.otaStatus = "Confirm install on screen...";
+                    svc.publishUiSnapshot();
+                } catch (Exception e) {
+                    svc.activeOtaSessionId = -1;
+                    svc.maintenanceSafeOff = false;
+                    svc.otaPendingUntilMonoMs = 0L;
+                    svc.reportOtaInstallStatus("Install UI failed: " + e.getMessage());
+                }
+            }
+        } else if (status == PackageInstaller.STATUS_SUCCESS) {
+            svc.activeOtaSessionId = -1;
+            svc.maintenanceSafeOff = false;
+            svc.otaPendingUntilMonoMs = 0L;
+            svc.reportOtaInstallStatus("Update installed!");
+        } else if (status != -999) {
+            svc.activeOtaSessionId = -1;
+            svc.maintenanceSafeOff = false;
+            svc.otaPendingUntilMonoMs = 0L;
+            svc.reportOtaInstallStatus("OTA install failed (" + status + "): " + (msg == null ? "" : msg));
+        }
+    }
+
+    private boolean hasAnyActuatorOrControlFault() {
+        return hal.hasActuatorFault() || controlLoopFault || commandVerifyFault;
+    }
+
+    private static long monotonicSec() {
+        return SystemClock.elapsedRealtime() / 1000L;
+    }
+
+    private void safeControlExecute(Runnable r) {
+        if (stopped || controlExec.isShutdown()) return;
+        try {
+            controlExec.execute(r);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean safeNetExecute(Runnable r) {
+        if (stopped || netExec.isShutdown()) return false;
+        try {
+            netExec.execute(r);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** H3: Single guarded control-tick entry point for ALL periodic & event-driven ticks. */
+    private void runControlTickGuarded() {
+        try {
+            runControlTickSerialized();
+            controlLoopFault = false;
+        } catch (Throwable fatal) {
+            controlLoopFault = true;
+            try {
+                if (cfg != null && cfg.polarityKnown && hal != null) {
+                    hal.writeSafeOff(cfg.relayInverted);
+                }
+            } catch (Throwable ignored) {
+            }
+            publishUiSnapshot();
+        }
+    }
+
+    private void runControlTickSerialized() {
+        long nowMono = monotonicSec();
+        HardwareHal.Sht3xReading sht = hal.readSht3x();
+        if (sht != null) {
+            lastShtRaw = sht.rawTempC;
+            lastShtComp = sht.compensatedTempC;
+            thermostat.updateSensor(ThermostatEngine.SRC_SHT3X, sht.compensatedTempC, nowMono, nowMono);
+        } else {
+            lastShtRaw = Double.NaN;
+            lastShtComp = Double.NaN;
+        }
+        double cpu = hal.readCpuTempC();
+        lastCpuC = Double.isNaN(cpu) ? Double.NaN : cpu;
+
+        final ThermostatEngine.Decision dec = thermostat.evaluateAt(nowMono);
+        if (sht != null && !ThermostatEngine.SRC_BLE.equals(dec.activeSensor)) {
+            lastHumidity = sht.humidityPct;
+        }
+
+        // H1: Retry persisting overtemp/cooldown state without queuing unbounded opsExec work!
+        final int otGen = thermostat.getPendingOvertempPersistGen();
+        if (otGen > 0 && !cfg.configCorrupt && overtempSaveInFlight.compareAndSet(false, true)) {
+            try {
+                opsExec.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            if (cfg.saveAtomic(cfgFile)) {
+                                thermostat.acknowledgeOvertempPersisted(otGen);
+                            }
+                        } finally {
+                            overtempSaveInFlight.set(false);
+                        }
+                    }
+                });
+            } catch (Exception rejected) {
+                overtempSaveInFlight.set(false);
+            }
+        }
+
+        long nowMonoMs = SystemClock.elapsedRealtime();
+        if (maintenanceSafeOff && nowMonoMs >= otaPendingUntilMonoMs) {
+            // Pass-6 H4 / Mythos M3: ONLY release safe-OFF after confirming PackageInstaller session is actually gone!
+            int sid = activeOtaSessionId;
+            boolean sessionGone = true;
+            if (sid >= 0) {
+                try {
+                    PackageInstaller pi = getPackageManager().getPackageInstaller();
+                    try {
+                        pi.abandonSession(sid);
+                    } catch (SecurityException ignored) {
+                        // Already abandoned or committed/completed
+                    }
+                    sessionGone = (pi.getSessionInfo(sid) == null);
+                } catch (Exception e) {
+                    sessionGone = false;
+                }
+            }
+            if (sessionGone) {
+                activeOtaSessionId = -1;
+                maintenanceSafeOff = false;
+                otaPendingUntilMonoMs = 0L;
+                otaInFlight.set(false);
+            }
+        }
+        boolean inOtaSafeOff = stopped || maintenanceSafeOff;
+        boolean desiredLogicalRelay = !inOtaSafeOff && dec.relayOn;
+
+        // C1 & H10 & Pass-4 H4: NEVER write relay pin if configCorrupt && !polarityKnown; preserve commandVerifyFault!
+        boolean writeOk = false;
+        Boolean confirmedPhys = null;
+        if (cfg.configCorrupt && !cfg.polarityKnown) {
+            confirmedPhys = hal.readRelay0Confirmed();
+        } else {
+            boolean physicalTarget = cfg.relayInverted ? !desiredLogicalRelay : desiredLogicalRelay;
+            HardwareHal.RelayResult rr = hal.setRelay0Atomic(physicalTarget);
+            writeOk = rr.writeOk;
+            confirmedPhys = rr.confirmedPhysical;
+            if (writeOk) {
+                commandVerifyFault = false;
+            } else {
+                commandVerifyFault = true;
+                // If energizing write failed verification, immediately attempt safe OFF (fault stays latched!)
+                if (desiredLogicalRelay) {
+                    HardwareHal.RelayResult safeRes = hal.setRelay0Atomic(cfg.relayInverted);
+                    confirmedPhys = safeRes.confirmedPhysical;
+                }
+            }
+            if (confirmedPhys != null) {
+                boolean confirmedLogical = cfg.relayInverted ? !confirmedPhys : confirmedPhys;
+                thermostat.confirmRelayState(confirmedLogical, nowMono);
+            }
+        }
+
+        long ticks = controlTicks.incrementAndGet();
+        boolean hasSensor = dec.currentTempC != null;
+        if (writeOk && hasSensor && !cfg.configCorrupt && !hasAnyActuatorOrControlFault()) {
+            lastGoodTickMonoMs.set(nowMonoMs);
+            if (!healthConfirmed) {
+                healthConfirmed = true;
+                opsExec.execute(new Runnable() { @Override public void run() { otaManager.markControlLoopHealthy(); } });
+            }
+        }
+
+        if (ticks % 12 == 0) {
+            opsExec.execute(new Runnable() { @Override public void run() { cachedLocalIp = computeLocalIp(); } });
+        }
+
+        long idleSec = (nowMonoMs - lastInteractionMonoMs) / 1000L;
+        if (!sleeping && idleSec >= cfg.sleepTimeoutSec) {
+            sleeping = true;
+            hal.setBacklight(cfg.nightBrightness);
+        }
+
+        publishUiSnapshot();
+
+        // M13 / Mythos M6: Dedicated single-thread mqttPubExec (never DiscardOldestPolicy dropping finally!)
+        final MqttLocalClient mc = mqttClient;
+        if (mc != null && mc.tryBeginPublishBatch()) {
+            final boolean fault = hasAnyActuatorOrControlFault() || cfg.configCorrupt;
+            final Boolean logicalRelay = (confirmedPhys != null && cfg.polarityKnown)
+                    ? (cfg.relayInverted ? !confirmedPhys : confirmedPhys) : null;
+            try {
+                mqttPubExec.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            String p = "hearthos/" + cfg.deviceId;
+                            mc.publish(p + "/thermostat/current_temp",
+                                    dec.currentTempC != null ? String.valueOf(dec.currentTempC) : "", true);
+                            mc.publish(p + "/thermostat/target_temp", String.valueOf(dec.activeTargetC), true);
+                            mc.publish(p + "/thermostat/mode", cfg.mode, true);
+                            mc.publish(p + "/thermostat/preset", cfg.preset, true);
+                            mc.publish(p + "/thermostat/action", dec.toHaHvacAction(fault), true);
+                            mc.publish(p + "/thermostat/protection_state", fault ? "fault" : dec.state, true);
+                            if (logicalRelay != null) {
+                                mc.publish(p + "/relay0/state", logicalRelay ? "ON" : "OFF", true);
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            mc.endPublishBatch();
+                        }
+                    }
+                });
+            } catch (Exception rejected) {
+                mc.endPublishBatch();
+            }
+        }
+    }
+
+    private void publishUiSnapshot() {
+        UiSnapshot snap = new UiSnapshot(
+                snapshotSeq.incrementAndGet(),
+                cfg.roomName,
+                cfg.mode,
+                cfg.preset,
+                thermostat.getLastDecision(),
+                lastShtRaw,
+                lastShtComp,
+                lastHumidity,
+                lastLux,
+                lastCpuC,
+                sleeping,
+                hasAnyActuatorOrControlFault(),
+                cfg.configCorrupt,
+                cachedLocalIp,
+                cfg.apiToken,
+                otaStatus,
+                pendingOtaManifest.get() != null,
+                discoveredHueIp,
+                cfg.hueAppKey != null && !cfg.hueAppKey.isEmpty(),
+                cfg.huePrimaryGroupId,
+                huePairStatus,
+                cfg.bleSensorMac,
+                bleScanner != null ? bleScanner.getLastScanError() : "",
+                lastHueGroups,
+                lastHueLights,
+                lastHueScenes,
+                bleScanner != null ? bleScanner.getDiscoveredSensors() : Collections.<BleBthomeScanner.DiscoveredSensor>emptyList(),
+                lastMediaSnap,
+                lastCastSpeakers,
+                cfg.castPresets);
+        lastSnapshot.set(snap);
+        UiListener l = uiListener;
+        if (l != null) {
+            l.onSnapshot(snap);
+        }
+    }
+
+    // ---- UI & API Actions ----
+
+    public void setTarget(final double targetC) {
+        safeControlExecute(new Runnable() {
+            @Override public void run() {
+                if (thermostat.setTarget(targetC)) {
+                    persistConfigAsync();
+                    runControlTickGuarded();
+                }
+            }
+        });
+    }
+
+    public void deltaEffectiveTarget(final double deltaC) {
+        safeControlExecute(new Runnable() {
+            @Override public void run() {
+                if (thermostat.deltaEffectiveTarget(deltaC)) {
+                    persistConfigAsync();
+                    runControlTickGuarded();
+                }
+            }
+        });
+    }
+
+    public void selectPreset(final String preset) {
+        safeControlExecute(new Runnable() {
+            @Override public void run() {
+                if (thermostat.setPreset(preset, monotonicSec())) {
+                    persistConfigAsync();
+                    runControlTickGuarded();
+                }
+            }
+        });
+    }
+
+    public void cycleMode() {
+        safeControlExecute(new Runnable() {
+            @Override public void run() {
+                String next = cfg.coolingInstalled
+                        ? ("heat".equals(cfg.mode) ? "cool" : ("cool".equals(cfg.mode) ? "off" : "heat"))
+                        : ("heat".equals(cfg.mode) ? "off" : "heat");
+                if (thermostat.setMode(next)) {
+                    persistConfigAsync();
+                    runControlTickGuarded();
+                }
+            }
+        });
+    }
+
+    public void toggleSleep() {
+        sleeping = true;
+        hal.setBacklight(cfg.nightBrightness);
+        publishUiSnapshot();
+    }
+
+    public void wakeFromSleep() {
+        sleeping = false;
+        lastInteractionMonoMs = SystemClock.elapsedRealtime();
+        hal.setBacklight(lastLux <= cfg.nightLuxThreshold ? cfg.nightWakeBrightness : cfg.activeBrightness);
+        publishUiSnapshot();
+    }
+
+    public void recordInteraction() {
+        lastInteractionMonoMs = SystemClock.elapsedRealtime();
+    }
+
+    public void rotateApiToken() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.rotateApiToken();
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void bindBleSensor(final String mac) {
+        safeControlExecute(new Runnable() {
+            @Override public void run() {
+                cfg.bleSensorMac = mac == null ? "" : mac.trim();
+                bleScanner.setBoundMac(cfg.bleSensorMac);
+                thermostat.clearSensor(ThermostatEngine.SRC_BLE);
+                persistConfigAsync();
+                runControlTickGuarded();
+            }
+        });
+    }
+
+    public void quickToggleRoomLights() {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        HueBridgeClient.GroupState target = resolvePrimaryHueGroup(hc.getGroupsSnapshot());
+        if (target != null) {
+            toggleHueGroup(target.groupId, !target.on);
+        }
+    }
+
+    private HueBridgeClient.GroupState resolvePrimaryHueGroup(List<HueBridgeClient.GroupState> groups) {
+        if (groups == null || groups.isEmpty()) return null;
+        if (cfg.huePrimaryGroupId != null && !cfg.huePrimaryGroupId.isEmpty()) {
+            for (HueBridgeClient.GroupState g : groups) {
+                if (cfg.huePrimaryGroupId.equals(g.groupId)) return g;
+            }
+            return null; // L8: Don't silently control a different room if configured group vanished
+        }
+        return groups.get(0);
+    }
+
+    public void pairDiscoveredHue() {
+        final String ip = !cfg.hueBridgeIp.isEmpty() ? cfg.hueBridgeIp : discoveredHueIp;
+        if (ip == null || ip.isEmpty()) {
+            huePairStatus = "No bridge IP yet — set at http://" + cachedLocalIp + ":8021";
+            publishUiSnapshot();
+            return;
+        }
+        final int gen = huePairGen.incrementAndGet();
+        huePairStatus = "Pairing with " + ip + "...";
+        publishUiSnapshot();
+        safeNetExecute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    HueBridgeClient client = new HueBridgeClient(ip, "", "");
+                    final String key = client.pairWithBridge();
+                    final String pin = client.getPinnedCertSha256();
+                    opsExec.execute(new Runnable() {
+                        @Override public void run() {
+                            if (huePairGen.get() != gen) return;
+                            cfg.hueBridgeIp = ip;
+                            cfg.hueAppKey = key;
+                            cfg.hueCertPinSha256 = pin;
+                            cfg.saveAtomic(cfgFile);
+                            huePairStatus = "Paired!";
+                            reinitHueClient();
+                            publishUiSnapshot();
+                        }
+                    });
+                } catch (Exception e) {
+                    huePairStatus = e.getMessage();
+                    publishUiSnapshot();
+                }
+            }
+        });
+    }
+
+    public void toggleHueGroup(final String groupId, final boolean newState) {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        safeNetExecute(new Runnable() {
+            @Override public void run() { try { hc.setGroupedLight(groupId, newState, null, null); } catch (Exception ignored) {} }
+        });
+    }
+
+    public void toggleHueLight(final String lightId, final boolean newState) {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        safeNetExecute(new Runnable() {
+            @Override public void run() { try { hc.setLight(lightId, newState, null, null); } catch (Exception ignored) {} }
+        });
+    }
+
+    public void dimHueLight(final String lightId, final float brightness) {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        safeNetExecute(new Runnable() {
+            @Override public void run() { try { hc.setLight(lightId, true, brightness, null); } catch (Exception ignored) {} }
+        });
+    }
+
+    public void setHueColorTemp(final int mirek) {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        safeNetExecute(new Runnable() {
+            @Override public void run() {
+                try {
+                    HueBridgeClient.GroupState target = resolvePrimaryHueGroup(hc.getGroupsSnapshot());
+                    if (target != null) hc.setGroupedLight(target.groupId, true, null, mirek);
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    public void recallHueScene(final String sceneId) {
+        final HueBridgeClient hc = hueClient;
+        if (hc == null) return;
+        safeNetExecute(new Runnable() {
+            @Override public void run() { try { hc.recallScene(sceneId); } catch (Exception ignored) {} }
+        });
+    }
+
+    public void selectCastSpeaker(final CastClient.SpeakerInfo speaker) {
+        if (speaker == null || !CastClient.isLanIpv4(speaker.host)) return;
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                cfg.castHost = speaker.host;
+                cfg.castPort = speaker.port;
+                cfg.castSpeakerName = speaker.name.length() > 48 ? speaker.name.substring(0, 48) : speaker.name;
+                cfg.castStableId = speaker.stableId == null ? "" : speaker.stableId;
+                cfg.saveAtomic(cfgFile);
+                reinitCastClient();
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public boolean castPlayPause() { CastClient cc = castClient; return cc != null && cc.submitPlayPauseAsync(); }
+    public boolean castNext() { CastClient cc = castClient; return cc != null && cc.submitNextAsync(); }
+    public boolean castPrev() { CastClient cc = castClient; return cc != null && cc.submitPrevAsync(); }
+    public boolean castStop() { CastClient cc = castClient; return cc != null && cc.submitStopAsync(); }
+    public boolean castVolume(float level) { CastClient cc = castClient; return cc != null && cc.submitVolumeAsync(level); }
+    public boolean castToggleMute() { CastClient cc = castClient; return cc != null && cc.submitToggleMuteAsync(); }
+
+    public boolean castPreset(final String presetName) {
+        final MqttLocalClient mc = mqttClient;
+        if (mc == null || !mc.isConnected() || presetName == null || presetName.trim().isEmpty()) return false;
+        mqttPubExec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject payload = new JSONObject()
+                            .put("speaker", cfg.castSpeakerName)
+                            .put("host", cfg.castHost)
+                            .put("port", cfg.castPort)
+                            .put("preset", presetName.trim());
+                    mc.publish("hearthos/" + cfg.deviceId + "/media/play_preset", payload.toString(), false);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        return true;
+    }
+
+    /** Pass-4 C3 / Mythos #6: Single-flight 2-tap Signed OTA with serialized safe-OFF interlock + private receiver. */
+    public void onOtaButtonTap() {
+        if (!otaInFlight.compareAndSet(false, true)) return;
+        final OtaManager.VerifiedManifest ready = pendingOtaManifest.getAndSet(null);
+        if (ready != null) {
+            otaStatus = "Downloading & verifying v" + ready.version + "...";
+            publishUiSnapshot();
+            boolean queued = safeNetExecute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        File apk = otaManager.downloadAndVerifyArtifact(ready);
+                        otaStatus = "Verified v" + ready.version + " · Entering safe OFF...";
+                        publishUiSnapshot();
+                        // Pass-5 H4: Set BOTH interlock deadline & flag atomically on controlExec before safe-OFF!
+                        Boolean safeOffOk = controlExec.submit(new Callable<Boolean>() {
+                            @Override
+                            public Boolean call() {
+                                if (!cfg.polarityKnown) return false;
+                                otaPendingUntilMonoMs = SystemClock.elapsedRealtime() + OTA_SAFE_OFF_WINDOW_MS;
+                                maintenanceSafeOff = true;
+                                HardwareHal.RelayResult rr = hal.setRelay0Atomic(cfg.relayInverted);
+                                if (rr.confirmedPhysical != null) {
+                                    boolean confirmedLogical = cfg.relayInverted ? !rr.confirmedPhysical : rr.confirmedPhysical;
+                                    thermostat.confirmRelayState(confirmedLogical, monotonicSec());
+                                }
+                                if (!rr.writeOk) {
+                                    maintenanceSafeOff = false;
+                                    otaPendingUntilMonoMs = 0L;
+                                }
+                                return rr.writeOk;
+                            }
+                        }).get(5, TimeUnit.SECONDS);
+                        if (!Boolean.TRUE.equals(safeOffOk)) {
+                            throw new IllegalStateException("Safe-OFF confirmation failed before OTA install");
+                        }
+                        stagePackageInstallerSession(apk);
+                        otaStatus = "Confirm v" + ready.version + " install prompt";
+                    } catch (Exception e) {
+                        maintenanceSafeOff = false;
+                        otaPendingUntilMonoMs = 0L;
+                        activeOtaSessionId = -1;
+                        otaStatus = "OTA err: " + e.getMessage();
+                        otaInFlight.set(false);
+                    }
+                    publishUiSnapshot();
+                }
+            });
+            if (!queued) {
+                otaInFlight.set(false);
+                otaStatus = "OTA busy — retry shortly";
+                publishUiSnapshot();
+            }
+            return;
+        }
+        otaStatus = "Checking signed manifest...";
+        publishUiSnapshot();
+        boolean queued = safeNetExecute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    OtaManager.VerifiedManifest m = otaManager.checkForUpdate();
+                    if (m.versionCode > OtaManager.CURRENT_VERSION_CODE) {
+                        pendingOtaManifest.set(m);
+                        otaStatus = "v" + m.version + " ready · Tap to Install";
+                    } else {
+                        otaStatus = "Up to date (v" + m.version + ")";
+                    }
+                } catch (Exception e) {
+                    otaStatus = "OTA: " + e.getMessage();
+                } finally {
+                    otaInFlight.set(false);
+                }
+                publishUiSnapshot();
+            }
+        });
+        if (!queued) {
+            otaInFlight.set(false);
+            otaStatus = "OTA busy — retry shortly";
+            publishUiSnapshot();
+        }
+    }
+
+    private void stagePackageInstallerSession(File verifiedApk) throws Exception {
+        PackageInstaller pi = getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(getPackageName());
+        int sessionId = pi.createSession(params);
+        activeOtaSessionId = sessionId;
+        PackageInstaller.Session session = pi.openSession(sessionId);
+        try {
+            try (FileInputStream fis = new FileInputStream(verifiedApk);
+                 OutputStream os = session.openWrite("hearthos_update.apk", 0, verifiedApk.length())) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
+                session.fsync(os);
+            }
+            Intent cb = new Intent(this, OtaInstallReceiver.class);
+            cb.setAction(OtaInstallReceiver.ACTION_RESULT);
+            PendingIntent piIntent = PendingIntent.getBroadcast(this, sessionId, cb, PendingIntent.FLAG_UPDATE_CURRENT);
+            session.commit(piIntent.getIntentSender());
+        } catch (Exception e) {
+            activeOtaSessionId = -1;
+            session.abandon();
+            throw e;
+        } finally {
+            session.close();
+        }
+    }
+
+    private void persistConfigAsync() {
+        opsExec.execute(new Runnable() { @Override public void run() { cfg.saveAtomic(cfgFile); } });
+    }
+
+    // ---- Supervised network client lifecycle (all executed on opsExec) ----
+
+    private void reinitHueClient() {
+        HueBridgeClient old = hueClient;
+        hueClient = null;
+        if (old != null) old.stopEventStream();
+        lastHueGroups = Collections.emptyList();
+        lastHueLights = Collections.emptyList();
+        lastHueScenes = Collections.emptyList();
+        if (cfg.hueBridgeIp == null || cfg.hueBridgeIp.isEmpty() || cfg.hueAppKey == null || cfg.hueAppKey.isEmpty()) {
+            publishUiSnapshot();
+            return;
+        }
+        try {
+            final HueBridgeClient hc = new HueBridgeClient(cfg.hueBridgeIp, cfg.hueAppKey, cfg.hueCertPinSha256);
+            hueClient = hc;
+            hc.startEventStream(new HueBridgeClient.Listener() {
+                @Override
+                public void onHueStateUpdated(
+                        List<HueBridgeClient.GroupState> groups,
+                        List<HueBridgeClient.LightState> lights,
+                        List<HueBridgeClient.SceneState> scenes) {
+                    if (hueClient != hc) return;
+                    lastHueGroups = groups;
+                    lastHueLights = lights;
+                    lastHueScenes = scenes;
+                    huePairStatus = "Connected";
+                    publishUiSnapshot();
+                }
+            });
+        } catch (Exception e) {
+            huePairStatus = e.getMessage();
+            publishUiSnapshot();
+        }
+    }
+
+    private void reinitCastClient() {
+        CastClient old = castClient;
+        castClient = null;
+        if (old != null) old.stop();
+        lastMediaSnap = CastClient.MediaSnapshot.disconnected(cfg.castSpeakerName, cfg.castHost, cfg.castPort);
+        if (cfg.castHost == null || cfg.castHost.isEmpty() || !CastClient.isLanIpv4(cfg.castHost)) {
+            publishUiSnapshot();
+            return;
+        }
+        try {
+            final CastClient cc = new CastClient(cfg.castSpeakerName, cfg.castHost, cfg.castPort);
+            castClient = cc;
+            cc.start(new CastClient.Listener() {
+                @Override
+                public void onMediaUpdated(CastClient.MediaSnapshot snapshot) {
+                    if (castClient != cc) return;
+                    lastMediaSnap = snapshot;
+                    publishUiSnapshot();
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void reinitMqttClient() {
+        final int myGen = mqttGen.incrementAndGet();
+        MqttLocalClient old = mqttClient;
+        mqttClient = null;
+        if (old != null) old.close();
+        safeControlExecute(new Runnable() {
+            @Override public void run() { thermostat.clearSensor(ThermostatEngine.SRC_MQTT); }
+        });
+        if (cfg.mqttHost == null || cfg.mqttHost.isEmpty()) return;
+        final String prefix = "hearthos/" + cfg.deviceId;
+        final MqttLocalClient mc = new MqttLocalClient(
+                cfg.mqttHost, cfg.mqttPort, cfg.deviceId, cfg.mqttUser, cfg.mqttPassword,
+                new MqttLocalClient.MessageListener() {
+                    @Override
+                    public void onMessage(String topic, String payload, boolean retained) {
+                        if (retained || mqttGen.get() != myGen) return;
+                        final long obsMono = monotonicSec();
+                        try {
+                            if (topic.equals(prefix + "/thermostat/set_target")) {
+                                setTarget(Double.parseDouble(payload.trim()));
+                            } else if (topic.equals(prefix + "/thermostat/set_preset")) {
+                                selectPreset(payload.trim());
+                            } else if (topic.equals(prefix + "/thermostat/set_mode")) {
+                                final String m = payload.trim();
+                                safeControlExecute(new Runnable() {
+                                    @Override public void run() {
+                                        if (mqttGen.get() != myGen) return;
+                                        if (thermostat.setMode(m)) {
+                                            persistConfigAsync();
+                                            runControlTickGuarded();
+                                        }
+                                    }
+                                });
+                            } else if (topic.equals(prefix + "/external/temperature")) {
+                                final double t = Double.parseDouble(payload.trim());
+                                safeControlExecute(new Runnable() {
+                                    @Override public void run() {
+                                        if (mqttGen.get() != myGen) return;
+                                        if (thermostat.updateSensor(ThermostatEngine.SRC_MQTT, t, obsMono, monotonicSec())) {
+                                            runControlTickGuarded();
+                                        }
+                                    }
+                                });
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+        mc.configureDiscovery(cfg.deviceId, cfg.roomName, cfg.coolingInstalled);
+        mqttClient = mc;
+        mc.startSupervised();
+    }
+
+    private LocalApiServer.Handler buildApiHandler() {
+        return new LocalApiServer.Handler() {
+            @Override public String getApiToken() { return cfg.apiToken; }
+
+            @Override
+            public JSONObject getHealthJson() {
+                ThermostatEngine.Decision d = thermostat.getLastDecision();
+                boolean hasSensor = d.currentTempC != null;
+                boolean fault = hasAnyActuatorOrControlFault();
+                long ticks = controlTicks.get();
+                long lastGood = lastGoodTickMonoMs.get();
+                long tickAgeSec = lastGood > 0L ? Math.max(0L, (SystemClock.elapsedRealtime() - lastGood) / 1000L) : 999999L;
+                boolean ready = ticks >= 1L && tickAgeSec <= 15L && !fault && !cfg.configCorrupt && hasSensor;
+                JSONObject h = new JSONObject();
+                try {
+                    h.put("ok", true);
+                    h.put("ready", ready);
+                    h.put("version", OtaManager.CURRENT_VERSION);
+                    h.put("version_code", OtaManager.CURRENT_VERSION_CODE);
+                    h.put("control_ticks", ticks);
+                    h.put("last_tick_age_sec", tickAgeSec);
+                    h.put("actuator_fault", fault);
+                    h.put("config_corrupt", cfg.configCorrupt);
+                    h.put("has_sensor", hasSensor);
+                    h.put("relay0_confirmed", hal.readRelay0Confirmed());
+                } catch (Exception ignored) {
+                }
+                return h;
+            }
+
+            @Override
+            public JSONObject getStateJson() {
+                ThermostatEngine.Decision d = thermostat.getLastDecision();
+                Boolean phys = hal.readRelay0Confirmed();
+                Boolean logical = (phys != null && cfg.polarityKnown) ? (cfg.relayInverted ? !phys : phys) : null;
+                JSONObject j = new JSONObject();
+                try {
+                    j.put("version", OtaManager.CURRENT_VERSION);
+                    j.put("room", cfg.roomName);
+                    j.put("mode", cfg.mode);
+                    j.put("preset", cfg.preset);
+                    j.put("cooling_installed", cfg.coolingInstalled);
+                    j.put("target_c", d.activeTargetC);
+                    j.put("configured_target_c", cfg.targetC);
+                    j.put("current_temp_c", d.currentTempC);
+                    j.put("active_sensor", d.activeSensor);
+                    j.put("state", d.state);
+                    j.put("overtemp_latched", d.overtempLatched);
+                    j.put("sensor_disagreement", d.sensorDisagreement);
+                    j.put("relay0_requested", d.relayOn);
+                    j.put("relay0_confirmed", phys);
+                    j.put("relay0_confirmed_logical", logical);
+                    j.put("actuator_fault", hasAnyActuatorOrControlFault());
+                    j.put("config_corrupt", cfg.configCorrupt);
+                    j.put("sht3x_raw_c", Double.isNaN(lastShtRaw) ? JSONObject.NULL : lastShtRaw);
+                    j.put("sht3x_comp_c", Double.isNaN(lastShtComp) ? JSONObject.NULL : lastShtComp);
+                    j.put("humidity_pct", Double.isNaN(lastHumidity) ? JSONObject.NULL : lastHumidity);
+                    j.put("lux", lastLux);
+                    j.put("cpu_temp_c", Double.isNaN(lastCpuC) ? JSONObject.NULL : lastCpuC);
+                    j.put("night_sleep", sleeping);
+                    j.put("hue_bridge_ip", cfg.hueBridgeIp);
+                    j.put("hue_paired", !cfg.hueAppKey.isEmpty());
+                    JSONArray bleArr = new JSONArray();
+                    for (BleBthomeScanner.DiscoveredSensor s : bleScanner.getDiscoveredSensors()) {
+                        bleArr.put(new JSONObject()
+                                .put("mac", s.mac)
+                                .put("temp_c", s.temperatureC)
+                                .put("humidity_pct", s.humidityPct)
+                                .put("battery_pct", s.batteryPct)
+                                .put("rssi", s.rssi));
+                    }
+                    j.put("ble_sensors", bleArr);
+                    j.put("media", lastMediaSnap.toJson());
+                } catch (Exception ignored) {
+                }
+                return j;
+            }
+
+            @Override public JSONObject getRedactedConfigJson() { return cfg.toPublicRedactedJson(); }
+
+            @Override
+            public boolean onUpdateConfig(final JSONObject patch) {
+                // M25: Validate fields upfront before submitting to opsExec
+                if (patch.has("bleSensorMac")) {
+                    String mac = patch.optString("bleSensorMac", "").trim();
+                    if (!mac.isEmpty() && !mac.matches("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")) return false;
+                }
+                if (patch.has("castHost")) {
+                    String ch = patch.optString("castHost", "").trim();
+                    if (!ch.isEmpty() && !CastClient.isLanIpv4(ch)) return false;
+                }
+                try {
+                    Future<Boolean> f = opsExec.submit(new Callable<Boolean>() {
+                        @Override
+                        public Boolean call() {
+                            if (cfg.configCorrupt) return false;
+                            boolean hueChanged = false, mqttChanged = false, castChanged = false;
+                            if (patch.has("roomName")) {
+                                String rn = patch.optString("roomName", "").trim();
+                                if (!rn.isEmpty() && rn.length() <= 40 && !rn.equals(cfg.roomName)) {
+                                    cfg.roomName = rn;
+                                    mqttChanged = !cfg.mqttHost.isEmpty(); // M16: refresh HA discovery on rename
+                                }
+                            }
+                            if (patch.has("hueBridgeIp")) {
+                                String newIp = patch.optString("hueBridgeIp", "").trim();
+                                if (!newIp.equals(cfg.hueBridgeIp)) {
+                                    huePairGen.incrementAndGet();
+                                    cfg.hueBridgeIp = newIp;
+                                    cfg.hueAppKey = "";
+                                    cfg.hueCertPinSha256 = "";
+                                    hueChanged = true;
+                                }
+                            }
+                            if (patch.has("huePrimaryGroupId")) {
+                                String gid = patch.optString("huePrimaryGroupId", "").trim();
+                                if (gid.length() <= 64) cfg.huePrimaryGroupId = gid;
+                            }
+                            if (patch.has("bleSensorMac")) {
+                                bindBleSensor(patch.optString("bleSensorMac", "").trim());
+                            }
+                            if (patch.has("mqttHost")) {
+                                String newHost = patch.optString("mqttHost", "").trim();
+                                if (newHost.length() <= 128 && !newHost.equals(cfg.mqttHost)) {
+                                    cfg.mqttHost = newHost;
+                                    cfg.mqttUser = "";
+                                    cfg.mqttPassword = "";
+                                    mqttChanged = true;
+                                }
+                            }
+                            if (patch.has("mqttPort")) {
+                                int mp = Math.max(1, Math.min(65535, patch.optInt("mqttPort", cfg.mqttPort)));
+                                if (mp != cfg.mqttPort) { cfg.mqttPort = mp; mqttChanged = true; }
+                            }
+                            if (patch.has("mqttUser")) {
+                                String u = patch.optString("mqttUser", "").trim();
+                                if (u.length() <= 64 && !u.equals(cfg.mqttUser)) { cfg.mqttUser = u; mqttChanged = true; }
+                            }
+                            if (patch.has("mqttPassword")) {
+                                String pw = patch.optString("mqttPassword", "");
+                                if (pw.length() <= 128 && !pw.equals(cfg.mqttPassword)) { cfg.mqttPassword = pw; mqttChanged = true; }
+                            }
+                            if (patch.has("castHost")) {
+                                String newCast = patch.optString("castHost", "").trim();
+                                boolean hostChanged = !newCast.equals(cfg.castHost);
+                                cfg.castHost = newCast;
+                                if (newCast.isEmpty()) cfg.castStableId = "";
+                                if (patch.has("castPort")) {
+                                    int cp = Math.max(1, Math.min(65535, patch.optInt("castPort", cfg.castPort)));
+                                    if (cp != cfg.castPort) { cfg.castPort = cp; castChanged = true; }
+                                } else if (hostChanged) {
+                                    cfg.castPort = 8009;
+                                }
+                                if (patch.has("castSpeakerName")) {
+                                    String nm = patch.optString("castSpeakerName", "").trim();
+                                    cfg.castSpeakerName = nm.length() > 48 ? nm.substring(0, 48) : nm;
+                                }
+                                if (hostChanged) castChanged = true;
+                            }
+                            if (patch.has("castPresets")) {
+                                String cp = patch.optString("castPresets", "").trim();
+                                if (cp.length() <= 120) cfg.castPresets = cp;
+                            }
+                            boolean saved = cfg.saveAtomic(cfgFile);
+                            if (hueChanged) reinitHueClient();
+                            if (mqttChanged) reinitMqttClient();
+                            if (castChanged) reinitCastClient();
+                            publishUiSnapshot();
+                            return saved;
+                        }
+                    });
+                    return Boolean.TRUE.equals(f.get(3, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            @Override
+            public String onPairHue(String bridgeIp) throws Exception {
+                final String ip = (bridgeIp != null && !bridgeIp.isEmpty())
+                        ? bridgeIp : (!cfg.hueBridgeIp.isEmpty() ? cfg.hueBridgeIp : discoveredHueIp);
+                if (ip == null || ip.isEmpty()) throw new IllegalStateException("No Hue Bridge IP configured or discovered");
+                final int gen = huePairGen.incrementAndGet();
+                HueBridgeClient client = new HueBridgeClient(ip, "", "");
+                final String key = client.pairWithBridge();
+                final String pin = client.getPinnedCertSha256();
+                opsExec.submit(new Runnable() {
+                    @Override public void run() {
+                        if (huePairGen.get() != gen) return;
+                        cfg.hueBridgeIp = ip;
+                        cfg.hueAppKey = key;
+                        cfg.hueCertPinSha256 = pin;
+                        cfg.saveAtomic(cfgFile);
+                        reinitHueClient();
+                    }
+                }).get(3, TimeUnit.SECONDS);
+                return key;
+            }
+
+            @Override
+            public boolean onApplyThermostatPatch(final JSONObject patch) {
+                final boolean hasTarget = patch.has("target_c");
+                final boolean hasDelta = patch.has("delta_c");
+                final boolean hasPreset = patch.has("preset");
+                final boolean hasMode = patch.has("mode");
+                final boolean resetOvertemp = patch.optBoolean("reset_overtemp", false);
+                final double targetVal = hasTarget ? patch.optDouble("target_c", Double.NaN) : Double.NaN;
+                final double deltaVal = hasDelta ? patch.optDouble("delta_c", Double.NaN) : Double.NaN;
+                final String presetVal = hasPreset ? patch.optString("preset", "") : "";
+                final String modeVal = hasMode ? patch.optString("mode", "") : "";
+
+                if (hasTarget && !HearthConfig.isFiniteInRange(targetVal, 5.0, 30.0)) return false;
+                if (hasDelta && !HearthConfig.isFiniteInRange(deltaVal, -10.0, 10.0)) return false;
+                if (hasPreset && !("schedule".equals(presetVal) || "manual".equals(presetVal)
+                        || "eco".equals(presetVal) || "away".equals(presetVal) || "boost".equals(presetVal))) return false;
+                if (hasMode && !("heat".equals(modeVal) || "off".equals(modeVal)
+                        || ("cool".equals(modeVal) && cfg.coolingInstalled))) return false;
+
+                try {
+                    return Boolean.TRUE.equals(controlExec.submit(new Callable<Boolean>() {
+                        @Override public Boolean call() {
+                            if (resetOvertemp && !thermostat.resetOvertempManual(monotonicSec())) {
+                                return false;
+                            }
+                            if (hasTarget) thermostat.setTarget(targetVal);
+                            if (hasDelta) thermostat.deltaEffectiveTarget(deltaVal);
+                            if (hasPreset) thermostat.setPreset(presetVal, monotonicSec());
+                            if (hasMode) thermostat.setMode(modeVal);
+                            persistConfigAsync();
+                            runControlTickGuarded();
+                            return true;
+                        }
+                    }).get(2, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean onExternalTemp(final double tempC) {
+                if (!HearthConfig.isFiniteInRange(tempC, -40.0, 85.0)) return false;
+                final long obsMono = monotonicSec();
+                try {
+                    return Boolean.TRUE.equals(controlExec.submit(new Callable<Boolean>() {
+                        @Override public Boolean call() {
+                            boolean ok = thermostat.updateSensor(
+                                    ThermostatEngine.SRC_HTTP, tempC, obsMono, monotonicSec(), ThermostatEngine.SRC_HTTP);
+                            if (ok) runControlTickGuarded();
+                            return ok;
+                        }
+                    }).get(2, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean onMediaCommand(final JSONObject cmd) {
+                String action = cmd.optString("action", "");
+                if ("play_pause".equals(action)) return castPlayPause();
+                if ("next".equals(action)) return castNext();
+                if ("prev".equals(action)) return castPrev();
+                if ("stop".equals(action)) return castStop();
+                if ("mute".equals(action)) return castToggleMute();
+                if ("volume".equals(action)) {
+                    double v = cmd.optDouble("level", Double.NaN);
+                    return HearthConfig.isFiniteInRange(v, 0.0, 1.0) && castVolume((float) v);
+                }
+                if ("select".equals(action)) {
+                    String host = cmd.optString("host", "").trim();
+                    int port = cmd.optInt("port", 8009);
+                    String name = cmd.optString("name", host).trim();
+                    if (!CastClient.isLanIpv4(host) || port < 1 || port > 65535 || name.length() > 48) return false;
+                    selectCastSpeaker(new CastClient.SpeakerInfo(name, "Google Cast", host, port));
+                    return true;
+                }
+                if ("preset".equals(action)) {
+                    String preset = cmd.optString("preset", "").trim();
+                    return !preset.isEmpty() && preset.length() <= 60 && castPreset(preset);
+                }
+                return false;
+            }
+        };
+    }
+
+    private static String computeLocalIp() {
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            for (NetworkInterface ni : Collections.list(nis)) {
+                if (ni.isLoopback() || !ni.isUp()) continue;
+                for (InetAddress addr : Collections.list(ni.getInetAddresses())) {
+                    if (addr instanceof Inet4Address) return addr.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "127.0.0.1";
+    }
+
+    @Override
+    public void onSensorChanged(SensorEvent event) {
+        if (event.sensor.getType() == Sensor.TYPE_LIGHT && event.values.length > 0) {
+            lastLux = event.values[0];
+        }
+    }
+
+    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+    @Override
+    public void onDestroy() {
+        stopped = true;
+        if (activeInstance == this) activeInstance = null;
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+        if (bleScanner != null) bleScanner.stop();
+        if (nsdCoordinator != null) nsdCoordinator.stop();
+        if (apiServer != null) apiServer.stop();
+        HueBridgeClient hc = hueClient;
+        if (hc != null) hc.stopEventStream();
+        CastClient cc = castClient;
+        if (cc != null) cc.stop();
+        MqttLocalClient mc = mqttClient;
+        if (mc != null) mc.close();
+
+        // H2: Wait cleanly for active control tick, then write verified safe OFF!
+        controlExec.shutdown();
+        try { controlExec.awaitTermination(2, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        controlExec.shutdownNow();
+        if (cfg != null && cfg.polarityKnown && hal != null) {
+            try { hal.writeSafeOff(cfg.relayInverted); } catch (Throwable ignored) {}
+        }
+
+        opsExec.shutdownNow();
+        mqttPubExec.shutdownNow();
+        netExec.shutdownNow();
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try { wakeLock.release(); } catch (Exception ignored) {}
+        }
+        super.onDestroy();
+    }
+}

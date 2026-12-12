@@ -1,0 +1,48 @@
+# Proprietary device captures and local artifacts (NEVER commit)
+captures/
+hearth-backup/
+release/
+*.img
+*.bin
+*.dbg
+*.apk
+*.apk.idsig
+*.aab
+*.zip
+*.tar.gz
+*.sha256
+
+# Build outputs and release bundles
+dist/
+build/
+app/build/
+app/out/
+*.class
+*.dex
+
+# Cryptographic keys, secrets, and ADB credentials
+.env
+.env.*
+*.pem
+*.key
+*.der
+*.crt
+*.jks
+*.keystore
+*.p12
+adbkey*
+ota/keys/
+
+# Python environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
