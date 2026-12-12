@@ -5,17 +5,17 @@
 <title>HearthOS — 720×720 Shelly Wall Display Gen 1 Simulator</title>
 <style>
   :root {
-    --bg: #07090d;
-    --panel: #0b0e14;
-    --card: #131823;
-    --card-on: #1e2636;
-    --amber: #ff9f43;
-    --amber-glow: rgba(255, 159, 67, 0.22);
-    --text: #f3f6fb;
-    --muted: #7c879c;
+    --bg: #0b0f14;
+    --panel: #11161f;
+    --card: #19212c;
+    --card-on: #37291f;
+    --amber: #ffb663;
+    --amber-glow: rgba(255, 182, 99, 0.20);
+    --text: #f5f4f0;
+    --muted: #a9b8c9;
     --accent: #52c4ff;
-    --green: #3ddc97;
-    --danger: #ff5c5c;
+    --green: #85dbbd;
+    --danger: #ff827c;
   }
   * { box-sizing: border-box; user-select: none; }
   body {
@@ -39,54 +39,67 @@
     flex-direction: column; align-items: center; justify-content: center; z-index: 20; cursor: pointer;
   }
   .screen.night-sleep .night-overlay { display: flex; }
-  .night-clock { font-size: 96px; font-weight: 200; color: #2b1d12; letter-spacing: 2px; }
-  .night-temp { font-size: 32px; color: #3a2618; margin-top: 8px; }
-  .ui-main { flex: 1; display: flex; flex-direction: column; padding: 22px; gap: 16px; background: var(--bg); }
-  .topbar { display: flex; justify-content: space-between; align-items: center; font-size: 16px; color: var(--muted); }
-  .pill { padding: 5px 12px; border-radius: 999px; background: var(--card); font-size: 14px; font-weight: 600; }
-  .pill.heating { background: var(--amber-glow); color: var(--amber); }
-  .tabs { display: flex; gap: 10px; }
+  .night-clock { font-size: 136px; font-weight: 200; color: #a06a42; letter-spacing: 2px; }
+  .night-temp { font-size: 40px; color: #a06a42; margin-top: 8px; }
+  .ui-main { flex: 1; display: flex; flex-direction: column; padding: 20px 24px; gap: 14px; background: var(--bg); }
+  .topbar { display: flex; gap: 12px; align-items: stretch; height: 84px; }
+  .hdr-card { flex: 1; padding: 12px 16px; border-radius: 20px; background: var(--card); border: 1.5px solid #243040; display: flex; flex-direction: column; justify-content: center; }
+  .hdr-title { font-size: 20px; font-weight: 700; color: var(--text); }
+  .hdr-sub { font-size: 15px; color: var(--amber); margin-top: 2px; }
+  .hdr-mini { width: 84px; border-radius: 20px; background: var(--card); border: 1.5px solid #243040; display: flex; align-items: center; justify-content: center; color: var(--text); cursor: pointer; }
+  .hdr-mini.accent { background: var(--card-on); border-color: var(--amber); color: var(--amber); }
+  .hdr-lights { width: 196px; border-radius: 20px; background: var(--card-on); border: 2px solid var(--amber); color: var(--amber); font-size: 20px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; }
+  .tabs { display: flex; gap: 10px; height: 84px; }
   .tab {
-    flex: 1; padding: 14px; border-radius: 14px; background: var(--card); color: var(--muted);
-    border: none; font-size: 18px; font-weight: 600; cursor: pointer;
+    flex: 1; padding: 8px 4px; border-radius: 18px; background: var(--panel); color: var(--muted);
+    border: 1px solid #243040; font-size: 15px; font-weight: 600; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; position: relative;
   }
-  .tab.active { background: var(--card-on); color: var(--text); outline: 2px solid rgba(255,159,67,0.45); }
-  .view { flex: 1; display: none; flex-direction: column; gap: 16px; }
+  .tab.active { background: var(--card-on); color: var(--amber); border: 2px solid var(--amber); }
+  .tab.active::before { content: ""; position: absolute; top: 3px; width: 44px; height: 4px; border-radius: 3px; background: var(--amber); }
+  .view { flex: 1; display: none; flex-direction: column; gap: 14px; }
   .view.active { display: flex; }
   .thermo-hero {
     flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    background: radial-gradient(circle at 50% 45%, rgba(255,159,67,0.12), transparent 65%);
-    border-radius: 22px; border: 1px solid rgba(255,255,255,0.06);
+    background: var(--panel); border-radius: 24px; border: 1.5px solid #6e4a24; position: relative; overflow: hidden; padding: 14px;
   }
-  .temp-big { font-size: 112px; font-weight: 300; line-height: 1; letter-spacing: -3px; }
-  .temp-sub { font-size: 22px; color: var(--muted); margin-top: 8px; }
-  .setpoint-row { display: flex; align-items: center; gap: 28px; margin-top: 22px; }
+  .temp-big { font-size: 132px; font-weight: 300; line-height: 0.95; letter-spacing: -4px; margin-top: 12px; }
+  .temp-sub { font-size: 24px; color: var(--amber); font-weight: 600; margin-top: 10px; }
+  .setpoint-row { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 20px; margin-top: 16px; }
   .round-btn {
-    width: 78px; height: 78px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.12);
-    background: var(--card); color: var(--text); font-size: 38px; cursor: pointer;
+    width: 118px; height: 94px; border-radius: 24px; border: 1.5px solid #243040;
+    background: var(--card); color: var(--text); font-size: 46px; cursor: pointer;
   }
-  .round-btn:active { background: var(--amber); color: #000; }
-  .target-val { font-size: 46px; font-weight: 600; color: var(--amber); min-width: 140px; text-align: center; }
-  .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .round-btn:active { background: var(--amber); color: #0b0f14; }
+  .target-val { font-size: 56px; font-weight: 700; color: var(--amber); text-align: center; line-height: 1; }
+  .target-sub { font-size: 14px; color: var(--muted); text-align: center; margin-top: 4px; letter-spacing: 0.5px; }
+  .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; height: 82px; }
   .preset-btn {
-    padding: 16px 8px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.06);
-    background: var(--card); color: var(--muted); font-size: 17px; font-weight: 600; cursor: pointer;
+    border-radius: 20px; border: 1.5px solid #243040;
+    background: var(--card); color: var(--muted); font-size: 19px; font-weight: 700; cursor: pointer;
   }
-  .preset-btn.active { background: var(--amber-glow); color: var(--amber); border-color: var(--amber); }
-  .tile-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  .preset-btn.active { background: var(--card-on); color: var(--amber); border: 2px solid var(--amber); }
+  .tile-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; flex: 1; }
+  .hue-split { display: flex; gap: 12px; }
+  .hue-pwr {
+    width: 92px; border-radius: 20px; background: var(--card); border: 1.5px solid #243040;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    font-size: 16px; font-weight: 700; color: var(--muted); cursor: pointer;
+  }
+  .hue-pwr.on { background: var(--card-on); border: 2px solid var(--amber); color: var(--amber); }
   .tile {
-    padding: 18px; border-radius: 18px; background: var(--card); border: 1px solid rgba(255,255,255,0.06);
-    display: flex; flex-direction: column; gap: 10px; cursor: pointer;
+    flex: 1; padding: 14px 16px; border-radius: 20px; background: var(--panel); border: 1.5px solid #243040;
+    display: flex; flex-direction: column; justify-content: space-between; cursor: pointer;
   }
-  .tile.on { background: linear-gradient(135deg, #252019, #181d29); border-color: rgba(255,159,67,0.45); }
-  .tile-title { font-size: 20px; font-weight: 600; }
-  .tile-sub { font-size: 14px; color: var(--muted); }
-  .scene-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .tile.on { border-color: #6e4a24; }
+  .tile-title { font-size: 19px; font-weight: 700; }
+  .tile-sub { font-size: 16px; color: var(--amber); }
+  .scene-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; height: 82px; }
   .scene-btn {
-    padding: 16px 8px; border-radius: 14px; background: var(--card); border: 1px solid rgba(255,255,255,0.07);
-    color: var(--text); font-size: 16px; font-weight: 600; cursor: pointer;
+    border-radius: 20px; background: var(--card); border: 1.5px solid #243040;
+    color: var(--text); font-size: 18px; font-weight: 700; cursor: pointer;
   }
-  .scene-btn.active { background: var(--amber); color: #0b0e14; }
+  .scene-btn.active { background: var(--amber); color: #0b0f14; border-color: var(--amber); }
   input[type=range] { width: 100%; accent-color: var(--amber); }
   .sim-panel {
     width: 370px; background: #0f131b; border-radius: 18px; padding: 20px;
@@ -112,18 +125,36 @@
       </div>
       <div class="ui-main">
         <div class="topbar">
-          <div><strong>HearthOS</strong> · Bedroom</div>
-          <div id="status-pill" class="pill">Idle</div>
-          <div id="sensor-pill" class="pill">BLE · 46% RH</div>
+          <div class="hdr-card">
+            <div class="hdr-title">Bedroom</div>
+            <div class="hdr-sub" id="status-pill">Mode: HEAT · 46% RH</div>
+          </div>
+          <div class="hdr-mini accent" onclick="castToggle()" title="Pause/Play Music">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          </div>
+          <div class="hdr-mini" onclick="castSkip(1)" title="Next Track">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><polygon points="4,5 15,12 4,19"/><rect x="17" y="5" width="3" height="14" rx="1"/></svg>
+          </div>
+          <div class="hdr-lights" id="sensor-pill" onclick="switchTab('hue')">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="10" r="5"/><line x1="9" y1="18" x2="15" y2="18"/><line x1="10" y1="21" x2="14" y2="21"/></svg>
+            Lights ON
+          </div>
         </div>
 
         <div id="view-thermo" class="view active">
           <div class="thermo-hero">
+            <svg width="360" height="72" viewBox="0 -14 360 86" style="position:absolute;top:12px;opacity:0.95;">
+              <path d="M 32 64 A 164 164 0 0 1 328 64" fill="none" stroke="#1d2633" stroke-width="6" stroke-linecap="round"/>
+              <path d="M 32 64 A 164 164 0 0 1 256 18" fill="none" stroke="#ffb663" stroke-width="6" stroke-linecap="round"/>
+            </svg>
             <div id="cur-temp" class="temp-big">20.5°</div>
-            <div id="temp-meta" class="temp-sub">Target 21.0° · Schedule</div>
+            <div id="temp-meta" class="temp-sub">Heating · 46% RH · Manual</div>
             <div class="setpoint-row">
               <button class="round-btn" onclick="deltaTarget(-0.5)">−</button>
-              <div id="target-val" class="target-val">21.0°</div>
+              <div>
+                <div id="target-val" class="target-val">22.0°</div>
+                <div class="target-sub" id="target-mode-sub">TARGET · MANUAL</div>
+              </div>
               <button class="round-btn" onclick="deltaTarget(+0.5)">+</button>
             </div>
           </div>
@@ -192,10 +223,22 @@
         </div>
 
         <div class="tabs">
-          <button id="tab-thermo" class="tab active" onclick="switchTab('thermo')">Climate</button>
-          <button id="tab-hue" class="tab" onclick="switchTab('hue')">Lights</button>
-          <button id="tab-music" class="tab" onclick="switchTab('music')">Music</button>
-          <button id="tab-sys" class="tab" onclick="switchTab('sys')">System</button>
+          <button id="tab-thermo" class="tab active" onclick="switchTab('thermo')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="10" y="3" width="4" height="12" rx="2"/><circle cx="12" cy="17" r="3.5" fill="currentColor"/></svg>
+            Climate
+          </button>
+          <button id="tab-hue" class="tab" onclick="switchTab('hue')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="10" r="5"/><line x1="9" y1="18" x2="15" y2="18"/></svg>
+            Lights
+          </button>
+          <button id="tab-music" class="tab" onclick="switchTab('music')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="18" cy="16" r="3" fill="currentColor"/></svg>
+            Music
+          </button>
+          <button id="tab-sys" class="tab" onclick="switchTab('sys')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M4.2 6l2.6 1.5M17.2 16.5l2.6 1.5M4.2 18l2.6-1.5M17.2 7.5l2.6-1.5"/></svg>
+            System
+          </button>
         </div>
       </div>
     </div>
@@ -299,26 +342,31 @@ function render(st) {
   const cur = th.current_temp_c !== null ? th.current_temp_c.toFixed(1) + '°' : '--.-°';
   document.getElementById('cur-temp').textContent = cur;
   document.getElementById('target-val').textContent = th.active_target_c.toFixed(1) + '°';
-  document.getElementById('temp-meta').textContent = `Target ${th.active_target_c.toFixed(1)}° · ${th.preset.toUpperCase()} · ${th.active_sensor}`;
-  const sp = document.getElementById('status-pill');
-  sp.textContent = th.state.toUpperCase();
-  sp.classList.toggle('heating', th.relay_on);
-  document.getElementById('sensor-pill').textContent = `${hal.ambient_humidity_pct}% RH · ${hal.lux} lx`;
+  const stWord = th.state === 'heating' ? 'Heating' : (th.state === 'idle' ? 'Idle' : th.state);
+  document.getElementById('temp-meta').textContent = `${stWord} · ${hal.ambient_humidity_pct}% RH${th.preset === 'manual' ? ' · Manual' : ''}`;
+  document.getElementById('target-mode-sub').textContent = `TARGET · ${th.preset.toUpperCase()}`;
+  document.getElementById('status-pill').textContent = `Mode: HEAT · ${hal.ambient_humidity_pct}% RH`;
   for (const p of ['schedule', 'boost', 'eco', 'away']) {
     document.getElementById('p-' + p).classList.toggle('active', th.preset === p);
   }
   document.getElementById('screen').classList.toggle('night-sleep', st.night_mode);
-  document.getElementById('night-temp').textContent = `${cur} · ${th.state}`;
+  document.getElementById('night-temp').textContent = `${cur} · ${stWord}`;
   document.getElementById('relay-sub').textContent = `${hal.relay0_on ? 'ON' : 'OFF'} · red_enable=${hal.relay0_on ? 1 : 0}`;
   document.getElementById('ha-sub').textContent = `${st.mqtt.discovery_count} HA entities published`;
 
   const tiles = document.getElementById('hue-tiles');
   tiles.innerHTML = st.hue.lights.map(l => `
-    <div class="tile ${l.on.on ? 'on' : ''}" onclick="toggleHueLight('${l.id}', ${l.on.on})">
-      <div class="tile-title">${l.metadata.name}</div>
-      <div class="tile-sub">${l.on.on ? Math.round(l.dimming.brightness) + '% · ' + Math.round(1e6/l.color_temperature.mirek) + 'K' : 'Off'}</div>
-      <input type="range" min="1" max="100" value="${Math.round(l.dimming.brightness)}"
-             onclick="event.stopPropagation()" onchange="dimHueLight('${l.id}', this.value, event)" />
+    <div class="hue-split">
+      <div class="hue-pwr ${l.on.on ? 'on' : ''}" onclick="toggleHueLight('${l.id}', ${l.on.on})">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="10" r="5"/><line x1="9" y1="18" x2="15" y2="18"/></svg>
+        ${l.on.on ? 'ON' : 'OFF'}
+      </div>
+      <div class="tile ${l.on.on ? 'on' : ''}">
+        <div class="tile-title">${l.metadata.name}</div>
+        <div class="tile-sub">${l.on.on ? Math.round(l.dimming.brightness) + '% · Drag' : 'Off · Drag'}</div>
+        <input type="range" min="1" max="100" value="${Math.round(l.dimming.brightness)}"
+               onclick="event.stopPropagation()" onchange="dimHueLight('${l.id}', this.value, event)" />
+      </div>
     </div>
   `).join('');
 
