@@ -57,6 +57,11 @@ EXPECTED_BOOT_SIZE = 16 * 1024 * 1024
 STOCK_STARGATE_PKG = "cloud.shelly.stargate"
 HEARTH_PKG = "org.hearthos.panel"
 PINNED_RELEASE_PUBKEY_HEX = "7cfc03e92ce5981ad88f867e88f1463bf90064123dedce7e1ed5f899c224685c"
+# Audited MT6580 X1 LK builds proven via full Thumb-2 disassembly (0x81e1dcac->0x81e1dce0->0x81e1dcb2,
+# 0x81e032fe->0x81e03302, 0x81e0bd9c=mtk_wdt_restart) to never halt boot on boot.img verification fail.
+AUDITED_NON_ENFORCING_LK_SHA256 = frozenset({
+    "dd39e116d875ab65c697680102bfac08980008c8d63b11fc47a091d9e06e4381",
+})
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -901,6 +906,7 @@ def main(argv=None) -> int:
     ap.add_argument("--flash-kernel", action="store_true", help="Opt-in: flash patched boot.img to mmcblk0p7")
     ap.add_argument("--confirm-brom-recovery", action="store_true", help="Required with --flash-kernel: acknowledge hardware recovery prerequisite")
     ap.add_argument("--override-lk-gate", action="store_true", help="Expert-only: allow kernel flash ONLY on indeterminate LK state after inspecting lk.img/seccfg.img")
+    ap.add_argument("--allow-audited-lk", action="store_true", help="Allow kernel flash on locked X1 ONLY when live lk partition SHA-256 matches an audited non-enforcing LK build")
     ap.add_argument("--keep-stock-enabled", action="store_true", help="Keep cloud.shelly.stargate enabled alongside HearthOS (debug only)")
     ap.add_argument("--room", default="", help="Optional room name (merged into config.json)")
     ap.add_argument("--ble-mac", default="", help="Optional Shelly BLU H&T MAC address (merged)")
@@ -943,6 +949,7 @@ def main(argv=None) -> int:
 
                     # M32 / H16: Validate ALL requested kernel-flash preconditions BEFORE mutating device!
                     allow_kernel_flash = False
+                    require_audited_lk_sha = False
                     if args.flash_kernel:
                         if not args.confirm_brom_recovery:
                             raise RuntimeError("Refusing --flash-kernel without --confirm-brom-recovery acknowledgement")
@@ -955,6 +962,9 @@ def main(argv=None) -> int:
                             allow_kernel_flash = True
                         elif gate_state == "indeterminate" and args.override_lk_gate:
                             allow_kernel_flash = True
+                        elif gate_state == "locked" and args.allow_audited_lk:
+                            allow_kernel_flash = True
+                            require_audited_lk_sha = True
                         else:
                             raise RuntimeError(
                                 f"Bootloader gate rejected --flash-kernel (state={gate_state}): {pf['kernel_flash_reason']}"
@@ -963,8 +973,16 @@ def main(argv=None) -> int:
                     backup_mf = backup_device(adb, args.backup_dir, pf, run_id)
                     result["backup"] = backup_mf
 
-                    # Pass-4 H6 / Mythos #5: REQUIRE valid 64-hex signed base_stock_sha256 before flashing kernel!
+                    # Pass-4 H6 / Mythos #5: REQUIRE valid 64-hex signed base_stock_sha256 + audited LK SHA before flashing kernel!
                     if allow_kernel_flash:
+                        if require_audited_lk_sha:
+                            live_lk_sha = (backup_mf.get("partitions", {}).get("lk", {}).get("sha256") or "").strip().lower()
+                            if live_lk_sha not in AUDITED_NON_ENFORCING_LK_SHA256:
+                                raise RuntimeError(
+                                    f"Live lk partition SHA-256 ({live_lk_sha}) is NOT in AUDITED_NON_ENFORCING_LK_SHA256; "
+                                    "refusing --flash-kernel on locked bootloader!"
+                                )
+                            result["audited_lk_sha256_verified"] = live_lk_sha
                         b_info = payload["boot_image"]
                         base_stock_sha = (b_info.get("base_stock_sha256") or "").strip().lower()
                         if not _is_hex64(base_stock_sha):

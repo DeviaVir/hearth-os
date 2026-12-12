@@ -288,12 +288,35 @@ public final class HardwareHal {
     }
 
     public double readCpuTempC() {
-        String raw = readSysfs(cpuThermalPath);
+        double v = parseThermalTempC(readSysfs(cpuThermalPath));
+        if (!Double.isNaN(v)) return v;
+        // On MT6580 Wall Display (no Li-Po battery), thermal_zone0 (mtktsbattery) reads -127000;
+        // scan thermal_zone1..9 for mtktscpu / cpu-sysrst when using default sysfs paths.
+        if (DEFAULT_CPU_THERMAL.equals(cpuThermalPath.getPath())) {
+            double fallback = Double.NaN;
+            for (int i = 0; i <= 9; i++) {
+                File dir = new File("/sys/class/thermal/thermal_zone" + i);
+                double zt = parseThermalTempC(readSysfs(new File(dir, "temp")));
+                if (Double.isNaN(zt)) continue;
+                String type = readSysfs(new File(dir, "type"));
+                if (type != null && type.toLowerCase(java.util.Locale.US).contains("cpu")) {
+                    return zt;
+                }
+                if (Double.isNaN(fallback)) fallback = zt;
+            }
+            return fallback;
+        }
+        return Double.NaN;
+    }
+
+    private static double parseThermalTempC(String raw) {
         if (raw == null || raw.isEmpty()) return Double.NaN;
         try {
             double v = Double.parseDouble(raw.trim());
             if (!Double.isFinite(v)) return Double.NaN;
-            return v > 200.0 ? (v / 1000.0) : v;
+            if (Math.abs(v) > 200.0) v /= 1000.0;
+            if (v < -40.0 || v > 125.0) return Double.NaN; // Reject MTK -127 C battery-absent sentinel
+            return Math.round(v * 100.0) / 100.0;
         } catch (Exception e) {
             return Double.NaN;
         }

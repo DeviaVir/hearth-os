@@ -95,3 +95,31 @@ def test_boot_image_forensic_layout_and_repack_roundtrip():
 
     rt_vml, _ = extract_vmlinux(repacked)
     assert rt_vml == patched_vml
+
+    # Execute the ACTUAL ARMv7 zImage decompress_kernel() (0x0a08) in Unicorn against repacked zImage!
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
+    from unicorn.arm_const import (
+        UC_ARM_REG_LR,
+        UC_ARM_REG_R0,
+        UC_ARM_REG_R1,
+        UC_ARM_REG_R2,
+        UC_ARM_REG_R3,
+        UC_ARM_REG_SP,
+    )
+
+    zimage = repacked[info.kernel_offset : info.kernel_offset + info.zimage_end]
+    mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    mu.mem_map(0x00000000, 16 * 1024 * 1024)
+    mu.mem_map(0x02000000, 1 * 1024 * 1024)
+    mu.mem_map(0x10000000, 24 * 1024 * 1024)
+    mu.mem_write(0x00000000, zimage)
+    ret_addr = 0x0000020C
+    mu.reg_write(UC_ARM_REG_R0, 0x10000000)
+    mu.reg_write(UC_ARM_REG_R1, 0x02010000)
+    mu.reg_write(UC_ARM_REG_R2, 0x02020000)
+    mu.reg_write(UC_ARM_REG_R3, 0)
+    mu.reg_write(UC_ARM_REG_SP, 0x0200FF00)
+    mu.reg_write(UC_ARM_REG_LR, ret_addr)
+    mu.emu_start(0x00000A08, ret_addr)
+    assert mu.reg_read(UC_ARM_REG_R0) == 0
+    assert bytes(mu.mem_read(0x10000000, len(patched_vml))) == patched_vml
