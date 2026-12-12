@@ -10,8 +10,8 @@ This bundle is self-contained for **Umbrel (`Python 3.13` + `openssl`, no native
 
 Unpack and verify checksums:
 ```bash
-tar -xzf hearth-os-v0.5.3-userspace-openclaw.tar.gz
-cd hearth-os-v0.5.3-openclaw
+tar -xzf hearth-os-v0.5.4-userspace-openclaw.tar.gz
+cd hearth-os-v0.5.4-openclaw
 sha256sum -c SHA256SUMS
 ```
 
@@ -29,7 +29,7 @@ python3 install.py --host <SHELLY_IP> --key <ADB_KEY_PATH> \
 ```
 
 ### 3a. Recommended: Userspace Install Only (Default, Reversible)
-Installs `org.hearthos.panel` (`v0.5.3`), preserves commissioned `commissioning.json` polarity & safety state (pass `--relay-inverted true|false` only if explicitly commissioning or recovering a quarantined config with `--clear-corrupt-lock`), grants Android 7.0 BLE location permissions + enables Bluetooth, verifies live app-UID `/api/health` over native ADB `tcp:8021` forwarding (`control_ticks >= 1`, `actuator_fault == false`, valid sensor) **before** disabling `cloud.shelly.stargate`, and does **not** touch `mmcblk0p7`:
+Installs `org.hearthos.panel` (`v0.5.4`), preserves commissioned `commissioning.json` polarity & safety state (pass `--relay-inverted true|false` only if explicitly commissioning or recovering a quarantined config with `--clear-corrupt-lock`), grants Android 7.0 BLE location permissions + enables Bluetooth, verifies live app-UID `/api/health` over native ADB `tcp:8021` forwarding (`control_ticks >= 1`, `actuator_fault == false`, valid sensor) **before** disabling `cloud.shelly.stargate`, and does **not** touch `mmcblk0p7`:
 ```bash
 python3 install.py --host <SHELLY_IP> --key <ADB_KEY_PATH> \
   --backup-dir <BACKUP_DIR> --room Bedroom --ble-mac <BLU_HT_MAC> --apply

@@ -35,11 +35,24 @@ import java.util.Queue;
  */
 public final class SharedNsdCoordinator {
     private static final int MAX_SPEAKERS = 16;
+    private static final int MAX_HUE_BRIDGES = 8;
     private static final int MAX_QUEUE = 32;
     private static final long RESOLVE_WATCHDOG_MS = 10_000L;
 
+    public static final class HueBridgeInfo {
+        public final String ip;
+        public final String name;
+        public final String serviceKey;
+
+        public HueBridgeInfo(String ip, String name, String serviceKey) {
+            this.ip = ip;
+            this.name = (name == null || name.trim().isEmpty()) ? ("Hue Bridge (" + ip + ")") : name.trim();
+            this.serviceKey = serviceKey == null ? ip : serviceKey;
+        }
+    }
+
     public interface Listener {
-        void onHueBridgeDiscovered(String ipAddress, String serviceName);
+        void onHueBridgesUpdated(List<HueBridgeInfo> bridges);
         void onCastSpeakersUpdated(List<CastClient.SpeakerInfo> speakers);
     }
 
@@ -58,6 +71,7 @@ public final class SharedNsdCoordinator {
     private final WifiManager wifiManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Queue<PendingResolve> resolveQueue = new ArrayDeque<>();
+    private final LinkedHashMap<String, HueBridgeInfo> hueBridges = new LinkedHashMap<>();
     private final LinkedHashMap<String, CastClient.SpeakerInfo> castSpeakers = new LinkedHashMap<>();
 
     private WifiManager.MulticastLock multicastLock;
@@ -94,6 +108,10 @@ public final class SharedNsdCoordinator {
 
     public synchronized List<CastClient.SpeakerInfo> getCastSpeakersSnapshot() {
         return new ArrayList<>(castSpeakers.values());
+    }
+
+    public synchronized List<HueBridgeInfo> getHueBridgesSnapshot() {
+        return new ArrayList<>(hueBridges.values());
     }
 
     public synchronized void start(Listener listener) {
@@ -194,11 +212,28 @@ public final class SharedNsdCoordinator {
 
             @Override
             public void onServiceLost(NsdServiceInfo service) {
-                if (!isHue && service != null && service.getServiceName() != null) {
-                    removeLostCastService(service.getServiceName());
+                if (service != null && service.getServiceName() != null) {
+                    if (isHue) removeLostHueService(service.getServiceName());
+                    else removeLostCastService(service.getServiceName());
                 }
             }
         };
+    }
+
+    private synchronized void removeLostHueService(String serviceName) {
+        String keyToRemove = null;
+        for (Map.Entry<String, HueBridgeInfo> e : hueBridges.entrySet()) {
+            if (e.getKey().equals(serviceName) || e.getValue().serviceKey.equals(serviceName)) {
+                keyToRemove = e.getKey();
+                break;
+            }
+        }
+        if (keyToRemove != null) {
+            hueBridges.remove(keyToRemove);
+            if (activeListener != null) {
+                activeListener.onHueBridgesUpdated(new ArrayList<>(hueBridges.values()));
+            }
+        }
     }
 
     private synchronized void removeLostCastService(String serviceName) {
@@ -283,8 +318,14 @@ public final class SharedNsdCoordinator {
         if (!CastClient.isLanIpv4(ip)) return;
 
         if (isHue) {
+            String svcName = resolved.getServiceName() == null ? ip : resolved.getServiceName();
+            if (!hueBridges.containsKey(ip) && hueBridges.size() >= MAX_HUE_BRIDGES) {
+                String oldest = hueBridges.keySet().iterator().next();
+                hueBridges.remove(oldest);
+            }
+            hueBridges.put(ip, new HueBridgeInfo(ip, svcName, svcName));
             if (activeListener != null) {
-                activeListener.onHueBridgeDiscovered(ip, resolved.getServiceName());
+                activeListener.onHueBridgesUpdated(new ArrayList<>(hueBridges.values()));
             }
             return;
         }

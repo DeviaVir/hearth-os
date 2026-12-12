@@ -111,11 +111,16 @@ public final class ThermostatEngine {
     private long lastSwitchMonoSec = -999999L;
     private long continuousOnStartMonoSec = 0L;
     private boolean continuousOnActive = false;
+    private Double heatLearnStartTempC = null;
+    private long heatLearnStartMonoSec = 0L;
+    private String heatLearnSensor = "";
+    private boolean heatLearnRecordedThisCycle = false;
     private long maxRuntimeCooldownUntilMonoSec = 0L;
     private long windowPauseUntilMonoSec = 0L;
     private long boostUntilMonoSec = 0L;
     private boolean overtempLatched;
     private boolean frostLatched = false;
+    private boolean earlyStartLatched = false;
     private int overtempPersistGen = 0;
     private int overtempAckedGen = 0;
     private volatile Decision lastDecision;
@@ -135,13 +140,6 @@ public final class ThermostatEngine {
             long rem = Math.min(MAX_RUNTIME_COOLDOWN_SEC, cfg.maxRuntimeCooldownUntilWallSec - nowWall);
             maxRuntimeCooldownUntilMonoSec = rem;
         }
-        weekdaySlots.add(new ScheduleSlot(6 * 60 + 30, 21.0));
-        weekdaySlots.add(new ScheduleSlot(9 * 60, 18.5));
-        weekdaySlots.add(new ScheduleSlot(17 * 60 + 30, 21.5));
-        weekdaySlots.add(new ScheduleSlot(22 * 60 + 30, 18.0));
-
-        weekendSlots.add(new ScheduleSlot(8 * 60, 21.0));
-        weekendSlots.add(new ScheduleSlot(23 * 60, 18.0));
 
         this.lastDecision = new Decision(
                 false, cfg.targetC, null, "none",
@@ -490,7 +488,7 @@ public final class ThermostatEngine {
             return lastDecision;
         }
 
-        // 6. Resolve active target & adaptive early-start using real day-of-week
+        // 6. Resolve active target & adaptive early-start using real day-of-week + learned room heat rate
         double activeTarget = cfg.targetC;
         boolean earlyStart = false;
         if ("boost".equals(cfg.preset)) {
@@ -509,25 +507,56 @@ public final class ThermostatEngine {
             activeTarget = sched[0];
             double minsToNext = sched[1];
             double nextTarget = sched[2];
+            int maxLead = Math.max(15, Math.min(240, cfg.earlyStartMaxLeadMin));
+            double heatRate = Math.max(0.25, Math.min(3.0, cfg.learnedHeatRateCPerHr));
             if (cfg.earlyStartEnabled && "heat".equals(cfg.mode)
-                    && nextTarget > activeTarget && minsToNext > 0 && minsToNext <= 60.0) {
+                    && nextTarget > activeTarget && minsToNext > 0 && minsToNext <= maxLead) {
                 double riseNeeded = Math.max(0.0, nextTarget - cur);
-                double leadMin = Math.min(60.0, Math.max(5.0, (riseNeeded / 1.5) * 60.0));
-                if (minsToNext <= leadMin) {
+                double leadMin = Math.min(maxLead, Math.max(10.0, (riseNeeded / heatRate) * 60.0));
+                if (earlyStartLatched || minsToNext <= leadMin) {
+                    earlyStartLatched = true;
                     activeTarget = nextTarget;
                     earlyStart = true;
                 }
+            } else {
+                earlyStartLatched = false;
             }
+        } else {
+            earlyStartLatched = false;
         }
 
-        // 7. Open-window detection (heat mode only; capped history size H4)
+        // 6b. Online room heat-rate learning (adapts early-start lead time to actual hydronic/radiator speed!)
+        if ("heat".equals(cfg.mode) && confirmedRelayOn && !disagreement) {
+            if (heatLearnStartTempC == null || !src.equals(heatLearnSensor)) {
+                heatLearnStartTempC = cur;
+                heatLearnStartMonoSec = nowMonoSec;
+                heatLearnSensor = src;
+                heatLearnRecordedThisCycle = false;
+            } else if (!heatLearnRecordedThisCycle) {
+                long elapsedSec = nowMonoSec - heatLearnStartMonoSec;
+                double deltaT = cur - heatLearnStartTempC;
+                if (elapsedSec >= 1200L && deltaT >= 0.4) {
+                    double obsRate = Math.max(0.25, Math.min(3.0, deltaT / (elapsedSec / 3600.0)));
+                    double updated = Math.round((0.75 * cfg.learnedHeatRateCPerHr + 0.25 * obsRate) * 100.0) / 100.0;
+                    cfg.learnedHeatRateCPerHr = Math.max(0.25, Math.min(3.0, updated));
+                    heatLearnRecordedThisCycle = true;
+                    overtempPersistGen++; // Reuse durable async config persistence channel
+                }
+            }
+        } else {
+            heatLearnStartTempC = null;
+            heatLearnRecordedThisCycle = false;
+        }
+
+        // 7. Open-window detection (heat mode only; 10-min sliding window, capped history size H4)
         if (cfg.openWindowEnabled && "heat".equals(cfg.mode)) {
             recentHistory.addLast(new SensorSample(cur, nowMonoSec, src));
             while (recentHistory.size() > MAX_HISTORY_SAMPLES
-                    || (!recentHistory.isEmpty() && (nowMonoSec - recentHistory.peekFirst().monoSec) > 360L)) {
+                    || (!recentHistory.isEmpty() && (nowMonoSec - recentHistory.peekFirst().monoSec) > 600L)) {
                 recentHistory.removeFirst();
             }
-            if (recentHistory.size() >= 2 && (recentHistory.peekFirst().tempC - cur) >= 1.5) {
+            double dropThreshold = Math.max(0.5, Math.min(4.0, cfg.openWindowDropC));
+            if (recentHistory.size() >= 2 && (recentHistory.peekFirst().tempC - cur) >= dropThreshold) {
                 windowPauseUntilMonoSec = Math.max(windowPauseUntilMonoSec, nowMonoSec + 900L);
             }
             if (nowMonoSec < windowPauseUntilMonoSec) {
@@ -594,22 +623,47 @@ public final class ThermostatEngine {
         return dow == Calendar.SATURDAY ? Calendar.SUNDAY : (dow + 1);
     }
 
+    private boolean isWorkDay(int calendarDow) {
+        return cfg.weekendWorkEnabled || !isWeekendDow(calendarDow);
+    }
+
+    /**
+     * Built-in configurable working-hours schedule:
+     *   - Working days [workStartMinute, workEndMinute) -> workTargetC (default 21.0 C, Mon-Fri 09:00-18:00)
+     *   - All other times & non-working weekends -> fallbackTargetC (default 19.0 C)
+     * Returns {currentTargetC, minsToNextTransition, nextTargetC}.
+     */
     private double[] scheduledTarget(int calendarDow, int minuteOfDay) {
-        List<ScheduleSlot> todaySlots = isWeekendDow(calendarDow) ? weekendSlots : weekdaySlots;
-        List<ScheduleSlot> prevSlots = isWeekendDow(prevDow(calendarDow)) ? weekendSlots : weekdaySlots;
-        List<ScheduleSlot> tomorrowSlots = isWeekendDow(nextDow(calendarDow)) ? weekendSlots : weekdaySlots;
-        if (todaySlots.isEmpty()) return new double[]{cfg.targetC, -1, cfg.targetC};
-        double current = prevSlots.get(prevSlots.size() - 1).targetC;
-        for (int i = 0; i < todaySlots.size(); i++) {
-            ScheduleSlot slot = todaySlots.get(i);
-            if (minuteOfDay >= slot.minuteOfDay) {
-                current = slot.targetC;
-            } else {
-                return new double[]{current, slot.minuteOfDay - minuteOfDay, slot.targetC};
+        int ws = Math.max(0, Math.min(1439, cfg.workStartMinute));
+        int we = Math.max(0, Math.min(1439, cfg.workEndMinute));
+        double workT = cfg.workTargetC;
+        double fallT = cfg.fallbackTargetC;
+        if (ws >= we) {
+            // Degenerate or disabled work window -> constant fallback target
+            return new double[]{fallT, -1.0, fallT};
+        }
+        boolean workToday = isWorkDay(calendarDow);
+        if (workToday && minuteOfDay >= ws && minuteOfDay < we) {
+            return new double[]{workT, (double) (we - minuteOfDay), fallT};
+        }
+        if (workToday && minuteOfDay < ws) {
+            return new double[]{fallT, (double) (ws - minuteOfDay), workT};
+        }
+        // After workEnd (or non-working day): find next working day's workStartMinute
+        int dow = calendarDow;
+        int daysAhead = 0;
+        for (int step = 1; step <= 7; step++) {
+            dow = nextDow(dow);
+            if (isWorkDay(dow)) {
+                daysAhead = step;
+                break;
             }
         }
-        ScheduleSlot firstTomorrow = tomorrowSlots.get(0);
-        return new double[]{current, (1440 - minuteOfDay) + firstTomorrow.minuteOfDay, firstTomorrow.targetC};
+        if (daysAhead <= 0) {
+            return new double[]{fallT, -1.0, fallT};
+        }
+        double minsToNext = (1440 - minuteOfDay) + (daysAhead - 1) * 1440.0 + ws;
+        return new double[]{fallT, minsToNext, workT};
     }
 
     private boolean applyMinCycle(boolean desired, long nowMonoSec, boolean force) {

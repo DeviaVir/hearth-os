@@ -105,8 +105,10 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onQuickToggleRoomLights() { if (service != null) service.quickToggleRoomLights(); }
     @Override public void onToggleSleep() { if (service != null) service.toggleSleep(); }
     @Override public void onWake() { if (service != null) service.wakeFromSleep(); }
+    @Override public void onCycleNightHours() { if (service != null) service.cycleNightHoursPreset(); }
+    @Override public void onCycleScheduleFeatures() { if (service != null) service.cycleScheduleFeatures(); }
     @Override public void onUserInteraction() { if (service != null) service.recordInteraction(); }
-    @Override public void onPairDiscoveredHue() { if (service != null) service.pairDiscoveredHue(); }
+    @Override public void onPairDiscoveredHue(String preferredIp) { if (service != null) service.pairHueBridge(preferredIp); }
     @Override public void onToggleHueGroup(String g, boolean s) { if (service != null) service.toggleHueGroup(g, s); }
     @Override public void onToggleHueLight(String id, boolean s) { if (service != null) service.toggleHueLight(id, s); }
     @Override public void onDimHueLight(String id, float b) { if (service != null) service.dimHueLight(id, b); }

@@ -19,12 +19,17 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -83,6 +88,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final String otaStatus;
         public final boolean otaUpdateReady;
         public final String discoveredHueIp;
+        public final List<SharedNsdCoordinator.HueBridgeInfo> discoveredHueBridges;
         public final boolean huePaired;
         public final String huePrimaryGroupId;
         public final String huePairStatus;
@@ -95,13 +101,26 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final CastClient.MediaSnapshot mediaSnap;
         public final List<CastClient.SpeakerInfo> castSpeakers;
         public final String castPresets;
+        public final String musicActionStatus;
+        public final boolean nightHoursEnabled;
+        public final String nightStart;
+        public final String nightEnd;
+        public final boolean inNightHours;
+        public final String workStart;
+        public final String workEnd;
+        public final double workTargetC;
+        public final double fallbackTargetC;
+        public final double learnedHeatRateCPerHr;
+        public final boolean earlyStartEnabled;
+        public final boolean openWindowEnabled;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
                 double sht3xRawC, double sht3xCompC, double humidityPct, float ambientLux,
                 double cpuTempC, boolean nightSleep, boolean actuatorFault, boolean configCorrupt,
                 String localIp, String apiTokenFull, String otaStatus, boolean otaUpdateReady,
-                String discoveredHueIp, boolean huePaired, String huePrimaryGroupId, String huePairStatus,
+                String discoveredHueIp, List<SharedNsdCoordinator.HueBridgeInfo> discoveredHueBridges,
+                boolean huePaired, String huePrimaryGroupId, String huePairStatus,
                 String boundBleMac, String bleLastError,
                 List<HueBridgeClient.GroupState> hueGroups,
                 List<HueBridgeClient.LightState> hueLights,
@@ -109,7 +128,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                 List<BleBthomeScanner.DiscoveredSensor> bleSensors,
                 CastClient.MediaSnapshot mediaSnap,
                 List<CastClient.SpeakerInfo> castSpeakers,
-                String castPresets) {
+                String castPresets, String musicActionStatus,
+                boolean nightHoursEnabled, String nightStart, String nightEnd, boolean inNightHours,
+                String workStart, String workEnd, double workTargetC, double fallbackTargetC,
+                double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -128,6 +150,7 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.otaStatus = otaStatus;
             this.otaUpdateReady = otaUpdateReady;
             this.discoveredHueIp = discoveredHueIp;
+            this.discoveredHueBridges = Collections.unmodifiableList(new ArrayList<>(discoveredHueBridges));
             this.huePaired = huePaired;
             this.huePrimaryGroupId = huePrimaryGroupId;
             this.huePairStatus = huePairStatus;
@@ -140,6 +163,18 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.mediaSnap = mediaSnap;
             this.castSpeakers = Collections.unmodifiableList(new ArrayList<>(castSpeakers));
             this.castPresets = castPresets;
+            this.musicActionStatus = musicActionStatus == null ? "" : musicActionStatus;
+            this.nightHoursEnabled = nightHoursEnabled;
+            this.nightStart = nightStart;
+            this.nightEnd = nightEnd;
+            this.inNightHours = inNightHours;
+            this.workStart = workStart;
+            this.workEnd = workEnd;
+            this.workTargetC = workTargetC;
+            this.fallbackTargetC = fallbackTargetC;
+            this.learnedHeatRateCPerHr = learnedHeatRateCPerHr;
+            this.earlyStartEnabled = earlyStartEnabled;
+            this.openWindowEnabled = openWindowEnabled;
         }
     }
 
@@ -196,11 +231,15 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile double lastCpuC = Double.NaN;
     private volatile String cachedLocalIp = "127.0.0.1";
     private volatile boolean sleeping = false;
+    private volatile boolean autoSleptByNightHours = false;
+    private volatile boolean inNightHours = false;
+    private volatile boolean wasInNightHours = false;
     private volatile boolean healthConfirmed = false;
     private volatile boolean stopped = false;
     private volatile long lastInteractionMonoMs = SystemClock.elapsedRealtime();
     private volatile String discoveredHueIp = "";
-    private volatile String huePairStatus = "Tap after pressing Hue Bridge link button";
+    private volatile List<SharedNsdCoordinator.HueBridgeInfo> lastHueBridges = Collections.emptyList();
+    private volatile String huePairStatus = "Press link button on any Hue Bridge, then tap Pair";
     private volatile String otaStatus = "v" + OtaManager.CURRENT_VERSION + " · Tap to Check";
     private volatile List<HueBridgeClient.GroupState> lastHueGroups = Collections.emptyList();
     private volatile List<HueBridgeClient.LightState> lastHueLights = Collections.emptyList();
@@ -208,6 +247,12 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile List<CastClient.SpeakerInfo> lastCastSpeakers = Collections.emptyList();
     private volatile CastClient.MediaSnapshot lastMediaSnap =
             CastClient.MediaSnapshot.disconnected("No Speaker", "", 8009);
+    private final AtomicLong playRequestSeq = new AtomicLong(0L);
+    private volatile String lastPlayRequestPrompt = "";
+    private volatile String lastPlayRequestSpeaker = "";
+    private volatile long lastPlayRequestWallSec = 0L;
+    private volatile String musicActionStatus = "";
+    private volatile long musicActionStatusUntilMonoMs = 0L;
 
     @Override
     public void onCreate() {
@@ -305,8 +350,9 @@ public final class ThermostatService extends Service implements SensorEventListe
         nsdCoordinator = new SharedNsdCoordinator(this);
         nsdCoordinator.start(new SharedNsdCoordinator.Listener() {
             @Override
-            public void onHueBridgeDiscovered(String ipAddress, String serviceName) {
-                discoveredHueIp = ipAddress;
+            public void onHueBridgesUpdated(List<SharedNsdCoordinator.HueBridgeInfo> bridges) {
+                lastHueBridges = bridges;
+                discoveredHueIp = bridges.isEmpty() ? "" : bridges.get(0).ip;
                 publishUiSnapshot();
             }
 
@@ -598,9 +644,33 @@ public final class ThermostatService extends Service implements SensorEventListe
         }
 
         long idleSec = (nowMonoMs - lastInteractionMonoMs) / 1000L;
-        if (!sleeping && idleSec >= cfg.sleepTimeoutSec) {
-            sleeping = true;
-            hal.setBacklight(cfg.nightBrightness);
+        Calendar calNow = Calendar.getInstance();
+        int minuteOfDay = calNow.get(Calendar.HOUR_OF_DAY) * 60 + calNow.get(Calendar.MINUTE);
+        boolean nowNight = cfg.nightHoursEnabled
+                && HearthConfig.isInMinuteWindow(minuteOfDay, cfg.nightStartMinute, cfg.nightEndMinute);
+        inNightHours = nowNight;
+        if (nowNight) {
+            if (!sleeping && idleSec >= 20L) {
+                sleeping = true;
+                autoSleptByNightHours = true;
+                hal.setBacklight(cfg.nightHoursBacklight);
+            }
+        } else {
+            if (wasInNightHours && sleeping && autoSleptByNightHours) {
+                sleeping = false;
+                autoSleptByNightHours = false;
+                lastInteractionMonoMs = nowMonoMs;
+                hal.setBacklight(cfg.activeBrightness);
+            } else if (!cfg.nightHoursEnabled && !sleeping && idleSec >= cfg.sleepTimeoutSec) {
+                sleeping = true;
+                autoSleptByNightHours = false;
+                hal.setBacklight(cfg.nightBrightness);
+            }
+        }
+        wasInNightHours = nowNight;
+        if (musicActionStatusUntilMonoMs > 0L && nowMonoMs >= musicActionStatusUntilMonoMs) {
+            musicActionStatus = "";
+            musicActionStatusUntilMonoMs = 0L;
         }
 
         publishUiSnapshot();
@@ -659,6 +729,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 otaStatus,
                 pendingOtaManifest.get() != null,
                 discoveredHueIp,
+                lastHueBridges,
                 cfg.hueAppKey != null && !cfg.hueAppKey.isEmpty(),
                 cfg.huePrimaryGroupId,
                 huePairStatus,
@@ -670,7 +741,19 @@ public final class ThermostatService extends Service implements SensorEventListe
                 bleScanner != null ? bleScanner.getDiscoveredSensors() : Collections.<BleBthomeScanner.DiscoveredSensor>emptyList(),
                 lastMediaSnap,
                 lastCastSpeakers,
-                cfg.castPresets);
+                cfg.castPresets,
+                musicActionStatus,
+                cfg.nightHoursEnabled,
+                HearthConfig.formatMinute(cfg.nightStartMinute),
+                HearthConfig.formatMinute(cfg.nightEndMinute),
+                inNightHours,
+                HearthConfig.formatMinute(cfg.workStartMinute),
+                HearthConfig.formatMinute(cfg.workEndMinute),
+                cfg.workTargetC,
+                cfg.fallbackTargetC,
+                cfg.learnedHeatRateCPerHr,
+                cfg.earlyStartEnabled,
+                cfg.openWindowEnabled);
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
@@ -729,17 +812,67 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     public void toggleSleep() {
         sleeping = true;
-        hal.setBacklight(cfg.nightBrightness);
+        autoSleptByNightHours = false;
+        hal.setBacklight(inNightHours ? cfg.nightHoursBacklight : cfg.nightBrightness);
         publishUiSnapshot();
     }
 
     public void wakeFromSleep() {
         sleeping = false;
+        autoSleptByNightHours = false;
         lastInteractionMonoMs = SystemClock.elapsedRealtime();
-        // Bedroom safety: if so6212d lux hasn't emitted yet (NaN), default conservatively to dim nightWakeBrightness!
-        boolean dimWake = Float.isNaN(lastLux) || lastLux <= cfg.nightLuxThreshold;
+        // Bedroom safety: dim wake during night hours or dark room (lux <= threshold or NaN)
+        boolean dimWake = inNightHours || Float.isNaN(lastLux) || lastLux <= cfg.nightLuxThreshold;
         hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
         publishUiSnapshot();
+    }
+
+    public void cycleNightHoursPreset() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                if (!cfg.nightHoursEnabled) {
+                    cfg.nightHoursEnabled = true;
+                    cfg.nightStartMinute = 23 * 60;
+                    cfg.nightEndMinute = 7 * 60 + 9;
+                } else if (cfg.nightStartMinute == 23 * 60 && cfg.nightEndMinute == 7 * 60 + 9) {
+                    cfg.nightStartMinute = 22 * 60 + 30;
+                    cfg.nightEndMinute = 7 * 60;
+                } else if (cfg.nightStartMinute == 22 * 60 + 30 && cfg.nightEndMinute == 7 * 60) {
+                    cfg.nightStartMinute = 23 * 60 + 30;
+                    cfg.nightEndMinute = 7 * 60 + 30;
+                } else if (cfg.nightStartMinute == 23 * 60 + 30 && cfg.nightEndMinute == 7 * 60 + 30) {
+                    cfg.nightStartMinute = 0;
+                    cfg.nightEndMinute = 7 * 60;
+                } else {
+                    cfg.nightHoursEnabled = false;
+                }
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void cycleScheduleFeatures() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                if (cfg.earlyStartEnabled && cfg.openWindowEnabled) {
+                    cfg.openWindowEnabled = false;
+                } else if (cfg.earlyStartEnabled) {
+                    cfg.earlyStartEnabled = false;
+                    cfg.openWindowEnabled = true;
+                } else if (cfg.openWindowEnabled) {
+                    cfg.openWindowEnabled = false;
+                } else {
+                    cfg.earlyStartEnabled = true;
+                    cfg.openWindowEnabled = true;
+                }
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
     }
 
     public void recordInteraction() {
@@ -790,40 +923,99 @@ public final class ThermostatService extends Service implements SensorEventListe
     }
 
     public void pairDiscoveredHue() {
-        final String ip = !cfg.hueBridgeIp.isEmpty() ? cfg.hueBridgeIp : discoveredHueIp;
-        if (ip == null || ip.isEmpty()) {
+        pairHueBridge("");
+    }
+
+    /**
+     * Multi-bridge-aware Hue pairing:
+     *   - If preferredIp is non-empty, pairs directly against that bridge.
+     *   - Otherwise tries EVERY discovered LAN Hue Bridge (plus configured IP) so pressing the
+     *     link button on EITHER of 2+ bridges automatically pairs the right one!
+     */
+    public void pairHueBridge(final String preferredIp) {
+        final List<String> candidates = collectHueBridgeCandidates(preferredIp);
+        if (candidates.isEmpty()) {
             huePairStatus = "No bridge IP yet — set at http://" + cachedLocalIp + ":8021";
             publishUiSnapshot();
             return;
         }
         final int gen = huePairGen.incrementAndGet();
-        huePairStatus = "Pairing with " + ip + "...";
+        huePairStatus = candidates.size() == 1
+                ? ("Pairing with " + candidates.get(0) + "...")
+                : ("Checking " + candidates.size() + " Hue Bridges...");
         publishUiSnapshot();
         safeNetExecute(new Runnable() {
             @Override
             public void run() {
-                try {
-                    HueBridgeClient client = new HueBridgeClient(ip, "", "");
-                    final String key = client.pairWithBridge();
-                    final String pin = client.getPinnedCertSha256();
+                String pairedIp = null;
+                String pairedKey = null;
+                String pairedPin = null;
+                String lastErr = "link button not pressed";
+                for (String ip : candidates) {
+                    if (huePairGen.get() != gen) return;
+                    try {
+                        HueBridgeClient client = new HueBridgeClient(ip, "", "");
+                        pairedKey = client.pairWithBridge();
+                        pairedPin = client.getPinnedCertSha256();
+                        pairedIp = ip;
+                        break;
+                    } catch (Exception e) {
+                        lastErr = e.getMessage() == null ? "pair failed" : e.getMessage();
+                    }
+                }
+                if (pairedIp != null && pairedKey != null) {
+                    final String winIp = pairedIp;
+                    final String winKey = pairedKey;
+                    final String winPin = pairedPin == null ? "" : pairedPin;
                     opsExec.execute(new Runnable() {
                         @Override public void run() {
                             if (huePairGen.get() != gen) return;
-                            cfg.hueBridgeIp = ip;
-                            cfg.hueAppKey = key;
-                            cfg.hueCertPinSha256 = pin;
+                            cfg.hueBridgeIp = winIp;
+                            cfg.hueAppKey = winKey;
+                            cfg.hueCertPinSha256 = winPin;
                             cfg.saveAtomic(cfgFile);
-                            huePairStatus = "Paired!";
+                            huePairStatus = "Paired with " + winIp;
                             reinitHueClient();
                             publishUiSnapshot();
                         }
                     });
-                } catch (Exception e) {
-                    huePairStatus = e.getMessage();
+                } else {
+                    if (candidates.size() > 1) {
+                        huePairStatus = "Press button on " + joinStrings(candidates, " or ") + ", then tap Pair";
+                    } else {
+                        huePairStatus = candidates.get(0) + ": " + lastErr;
+                    }
                     publishUiSnapshot();
                 }
             }
         });
+    }
+
+    private List<String> collectHueBridgeCandidates(String preferredIp) {
+        LinkedHashSet<String> ips = new LinkedHashSet<>();
+        if (preferredIp != null && !preferredIp.trim().isEmpty()) {
+            ips.add(preferredIp.trim());
+            return new ArrayList<>(ips);
+        }
+        for (SharedNsdCoordinator.HueBridgeInfo b : lastHueBridges) {
+            if (b.ip != null && !b.ip.isEmpty()) ips.add(b.ip);
+        }
+        if (cfg.hueBridgeIp != null && !cfg.hueBridgeIp.trim().isEmpty()) {
+            ips.add(cfg.hueBridgeIp.trim());
+        }
+        if (discoveredHueIp != null && !discoveredHueIp.isEmpty()) {
+            ips.add(discoveredHueIp);
+        }
+        return new ArrayList<>(ips);
+    }
+
+    private static String joinStrings(List<String> list, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(list.get(i));
+        }
+        return sb.toString();
     }
 
     public void toggleHueGroup(final String groupId, final boolean newState) {
@@ -886,7 +1078,123 @@ public final class ThermostatService extends Service implements SensorEventListe
         });
     }
 
-    public boolean castPlayPause() { CastClient cc = castClient; return cc != null && cc.submitPlayPauseAsync(); }
+    public boolean castPlayPause() {
+        CastClient cc = castClient;
+        if (cc != null && cc.canControlMedia()) {
+            return cc.submitPlayPauseAsync();
+        }
+        return triggerPlayMusicOnSpeaker("");
+    }
+
+    /**
+     * When nothing is playing on the selected speaker, send "play some music on <speaker>" via
+     * LAN webhook (OpenClaw / HA), MQTT, and/or direct Cast default stream URL, and expose the
+     * play request in /api/state so LAN automations can act on it immediately.
+     */
+    public boolean triggerPlayMusicOnSpeaker(String optionalPreset) {
+        String spk = (cfg.castSpeakerName != null && !cfg.castSpeakerName.trim().isEmpty())
+                ? cfg.castSpeakerName.trim()
+                : (!lastCastSpeakers.isEmpty() ? lastCastSpeakers.get(0).name : "speaker");
+        final String prompt = (optionalPreset != null && !optionalPreset.trim().isEmpty())
+                ? ("play " + optionalPreset.trim() + " on " + spk)
+                : ("play some music on " + spk);
+        final long seq = playRequestSeq.incrementAndGet();
+        lastPlayRequestPrompt = prompt;
+        lastPlayRequestSpeaker = spk;
+        lastPlayRequestWallSec = System.currentTimeMillis() / 1000L;
+        musicActionStatus = "Sent: " + prompt;
+        musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+        publishUiSnapshot();
+
+        final JSONObject payload = new JSONObject();
+        try {
+            payload.put("action", "play_music");
+            payload.put("seq", seq);
+            payload.put("prompt", prompt);
+            payload.put("speaker", spk);
+            payload.put("host", cfg.castHost);
+            payload.put("port", cfg.castPort);
+            if (optionalPreset != null && !optionalPreset.trim().isEmpty()) {
+                payload.put("preset", optionalPreset.trim());
+            }
+        } catch (Exception ignored) {
+        }
+
+        boolean dispatched = false;
+        final String webhook = cfg.musicWebhookUrl;
+        final String webhookTok = cfg.musicWebhookToken;
+        if (webhook != null && !webhook.trim().isEmpty() && isAllowedLanWebhookUrl(webhook)) {
+            dispatched = true;
+            safeNetExecute(new Runnable() {
+                @Override public void run() {
+                    postLanJsonWebhook(webhook.trim(), webhookTok, payload.toString());
+                }
+            });
+        }
+
+        final MqttLocalClient mc = mqttClient;
+        if (mc != null && mc.isConnected()) {
+            dispatched = true;
+            mqttPubExec.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        mc.publish("hearthos/" + cfg.deviceId + "/media/play_music", payload.toString(), false);
+                        if (optionalPreset != null && !optionalPreset.trim().isEmpty()) {
+                            mc.publish("hearthos/" + cfg.deviceId + "/media/play_preset", payload.toString(), false);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }
+
+        final CastClient cc = castClient;
+        final String streamUrl = cfg.castDefaultStreamUrl;
+        if (!dispatched && cc != null && cc.canControlReceiver()
+                && streamUrl != null && !streamUrl.trim().isEmpty()) {
+            cc.submitLaunchAndLoadUrlAsync(streamUrl.trim(), spk + " Music");
+        }
+        return true;
+    }
+
+    private static boolean isAllowedLanWebhookUrl(String urlStr) {
+        try {
+            URL u = new URL(urlStr.trim());
+            String proto = u.getProtocol().toLowerCase(java.util.Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) return false;
+            InetAddress addr = InetAddress.getByName(u.getHost());
+            return addr.isSiteLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void postLanJsonWebhook(String urlStr, String bearerToken, String jsonBody) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(urlStr);
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(5000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
+            byte[] data = jsonBody.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(data.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(data);
+            }
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     public boolean castNext() { CastClient cc = castClient; return cc != null && cc.submitNextAsync(); }
     public boolean castPrev() { CastClient cc = castClient; return cc != null && cc.submitPrevAsync(); }
     public boolean castStop() { CastClient cc = castClient; return cc != null && cc.submitStopAsync(); }
@@ -894,22 +1202,8 @@ public final class ThermostatService extends Service implements SensorEventListe
     public boolean castToggleMute() { CastClient cc = castClient; return cc != null && cc.submitToggleMuteAsync(); }
 
     public boolean castPreset(final String presetName) {
-        final MqttLocalClient mc = mqttClient;
-        if (mc == null || !mc.isConnected() || presetName == null || presetName.trim().isEmpty()) return false;
-        mqttPubExec.execute(new Runnable() {
-            @Override public void run() {
-                try {
-                    JSONObject payload = new JSONObject()
-                            .put("speaker", cfg.castSpeakerName)
-                            .put("host", cfg.castHost)
-                            .put("port", cfg.castPort)
-                            .put("preset", presetName.trim());
-                    mc.publish("hearthos/" + cfg.deviceId + "/media/play_preset", payload.toString(), false);
-                } catch (Exception ignored) {
-                }
-            }
-        });
-        return true;
+        if (presetName == null || presetName.trim().isEmpty()) return false;
+        return triggerPlayMusicOnSpeaker(presetName.trim());
     }
 
     /** Pass-4 C3 / Mythos #6: Single-flight 2-tap Signed OTA with serialized safe-OFF interlock + private receiver. */
@@ -1201,8 +1495,27 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("lux", Float.isNaN(lastLux) ? JSONObject.NULL : lastLux);
                     j.put("cpu_temp_c", Double.isNaN(lastCpuC) ? JSONObject.NULL : lastCpuC);
                     j.put("night_sleep", sleeping);
+                    j.put("night_hours_enabled", cfg.nightHoursEnabled);
+                    j.put("night_start", HearthConfig.formatMinute(cfg.nightStartMinute));
+                    j.put("night_end", HearthConfig.formatMinute(cfg.nightEndMinute));
+                    j.put("in_night_hours", inNightHours);
+                    j.put("work_start", HearthConfig.formatMinute(cfg.workStartMinute));
+                    j.put("work_end", HearthConfig.formatMinute(cfg.workEndMinute));
+                    j.put("work_target_c", cfg.workTargetC);
+                    j.put("fallback_target_c", cfg.fallbackTargetC);
+                    j.put("weekend_work_enabled", cfg.weekendWorkEnabled);
+                    j.put("learned_heat_rate_c_per_hr", cfg.learnedHeatRateCPerHr);
+                    j.put("early_start_enabled", cfg.earlyStartEnabled);
+                    j.put("early_start_active", d.earlyStartActive);
+                    j.put("open_window_enabled", cfg.openWindowEnabled);
+                    j.put("open_window_paused", d.openWindowPaused);
                     j.put("hue_bridge_ip", cfg.hueBridgeIp);
                     j.put("discovered_hue_ip", discoveredHueIp);
+                    JSONArray hbArr = new JSONArray();
+                    for (SharedNsdCoordinator.HueBridgeInfo hb : lastHueBridges) {
+                        hbArr.put(new JSONObject().put("ip", hb.ip).put("name", hb.name));
+                    }
+                    j.put("discovered_hue_bridges", hbArr);
                     j.put("hue_paired", !cfg.hueAppKey.isEmpty());
                     j.put("hue_primary_group_id", cfg.huePrimaryGroupId);
                     JSONArray hgArr = new JSONArray();
@@ -1254,6 +1567,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                     }
                     j.put("cast_speakers", spkArr);
                     j.put("media", lastMediaSnap.toJson());
+                    j.put("play_request", new JSONObject()
+                            .put("seq", playRequestSeq.get())
+                            .put("prompt", lastPlayRequestPrompt)
+                            .put("speaker", lastPlayRequestSpeaker)
+                            .put("wall_sec", lastPlayRequestWallSec));
                 } catch (Exception ignored) {
                 }
                 return j;
@@ -1325,6 +1643,82 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 int nb = patch.optInt("nightBrightness", cfg.nightBrightness);
                                 if (nb >= 0 && nb <= 40) cfg.nightBrightness = nb;
                             }
+                            if (patch.has("nightHoursEnabled")) {
+                                cfg.nightHoursEnabled = patch.optBoolean("nightHoursEnabled", cfg.nightHoursEnabled);
+                            }
+                            if (patch.has("nightStart")) {
+                                cfg.nightStartMinute = HearthConfig.parseMinute(patch.optString("nightStart", ""), cfg.nightStartMinute);
+                            }
+                            if (patch.has("nightStartMinute")) {
+                                int m = patch.optInt("nightStartMinute", cfg.nightStartMinute);
+                                if (m >= 0 && m <= 1439) cfg.nightStartMinute = m;
+                            }
+                            if (patch.has("nightEnd")) {
+                                cfg.nightEndMinute = HearthConfig.parseMinute(patch.optString("nightEnd", ""), cfg.nightEndMinute);
+                            }
+                            if (patch.has("nightEndMinute")) {
+                                int m = patch.optInt("nightEndMinute", cfg.nightEndMinute);
+                                if (m >= 0 && m <= 1439) cfg.nightEndMinute = m;
+                            }
+                            if (patch.has("nightHoursBacklight")) {
+                                int nb = patch.optInt("nightHoursBacklight", cfg.nightHoursBacklight);
+                                if (nb >= 0 && nb <= 20) cfg.nightHoursBacklight = nb;
+                            }
+                            if (patch.has("workStart")) {
+                                cfg.workStartMinute = HearthConfig.parseMinute(patch.optString("workStart", ""), cfg.workStartMinute);
+                            }
+                            if (patch.has("workStartMinute")) {
+                                int m = patch.optInt("workStartMinute", cfg.workStartMinute);
+                                if (m >= 0 && m <= 1439) cfg.workStartMinute = m;
+                            }
+                            if (patch.has("workEnd")) {
+                                cfg.workEndMinute = HearthConfig.parseMinute(patch.optString("workEnd", ""), cfg.workEndMinute);
+                            }
+                            if (patch.has("workEndMinute")) {
+                                int m = patch.optInt("workEndMinute", cfg.workEndMinute);
+                                if (m >= 0 && m <= 1439) cfg.workEndMinute = m;
+                            }
+                            if (patch.has("workTargetC")) {
+                                double wt = patch.optDouble("workTargetC", cfg.workTargetC);
+                                if (HearthConfig.isFiniteInRange(wt, 5.0, 30.0)) cfg.workTargetC = Math.round(wt * 2.0) / 2.0;
+                            }
+                            if (patch.has("fallbackTargetC")) {
+                                double ft = patch.optDouble("fallbackTargetC", cfg.fallbackTargetC);
+                                if (HearthConfig.isFiniteInRange(ft, 5.0, 30.0)) cfg.fallbackTargetC = Math.round(ft * 2.0) / 2.0;
+                            }
+                            if (patch.has("weekendWorkEnabled")) {
+                                cfg.weekendWorkEnabled = patch.optBoolean("weekendWorkEnabled", cfg.weekendWorkEnabled);
+                            }
+                            if (patch.has("earlyStartEnabled")) {
+                                cfg.earlyStartEnabled = patch.optBoolean("earlyStartEnabled", cfg.earlyStartEnabled);
+                            }
+                            if (patch.has("earlyStartMaxLeadMin")) {
+                                int ml = patch.optInt("earlyStartMaxLeadMin", cfg.earlyStartMaxLeadMin);
+                                if (ml >= 15 && ml <= 240) cfg.earlyStartMaxLeadMin = ml;
+                            }
+                            if (patch.has("openWindowEnabled")) {
+                                cfg.openWindowEnabled = patch.optBoolean("openWindowEnabled", cfg.openWindowEnabled);
+                            }
+                            if (patch.has("openWindowDropC")) {
+                                double dc = patch.optDouble("openWindowDropC", cfg.openWindowDropC);
+                                if (HearthConfig.isFiniteInRange(dc, 0.5, 4.0)) cfg.openWindowDropC = dc;
+                            }
+                            if (patch.has("musicWebhookUrl")) {
+                                String wu = patch.optString("musicWebhookUrl", "").trim();
+                                if (wu.isEmpty() || (wu.length() <= 256 && isAllowedLanWebhookUrl(wu))) {
+                                    cfg.musicWebhookUrl = wu;
+                                }
+                            }
+                            if (patch.has("musicWebhookToken")) {
+                                String wt = patch.optString("musicWebhookToken", "").trim();
+                                if (wt.length() <= 256) cfg.musicWebhookToken = wt;
+                            }
+                            if (patch.has("castDefaultStreamUrl")) {
+                                String su = patch.optString("castDefaultStreamUrl", "").trim();
+                                if (su.isEmpty() || (su.length() <= 512 && (su.startsWith("http://") || su.startsWith("https://")))) {
+                                    cfg.castDefaultStreamUrl = su;
+                                }
+                            }
                             if (patch.has("bleSensorMac")) {
                                 bindBleSensor(patch.optString("bleSensorMac", "").trim());
                             }
@@ -1390,24 +1784,43 @@ public final class ThermostatService extends Service implements SensorEventListe
 
             @Override
             public String onPairHue(String bridgeIp) throws Exception {
-                final String ip = (bridgeIp != null && !bridgeIp.isEmpty())
-                        ? bridgeIp : (!cfg.hueBridgeIp.isEmpty() ? cfg.hueBridgeIp : discoveredHueIp);
-                if (ip == null || ip.isEmpty()) throw new IllegalStateException("No Hue Bridge IP configured or discovered");
+                final List<String> candidates = collectHueBridgeCandidates(bridgeIp);
+                if (candidates.isEmpty()) throw new IllegalStateException("No Hue Bridge IP configured or discovered");
                 final int gen = huePairGen.incrementAndGet();
-                HueBridgeClient client = new HueBridgeClient(ip, "", "");
-                final String key = client.pairWithBridge();
-                final String pin = client.getPinnedCertSha256();
+                String winIp = null;
+                String winKey = null;
+                String winPin = "";
+                Exception lastEx = null;
+                for (String ip : candidates) {
+                    try {
+                        HueBridgeClient client = new HueBridgeClient(ip, "", "");
+                        winKey = client.pairWithBridge();
+                        winPin = client.getPinnedCertSha256();
+                        winIp = ip;
+                        break;
+                    } catch (Exception e) {
+                        lastEx = e;
+                    }
+                }
+                if (winIp == null || winKey == null) {
+                    throw new IllegalStateException("Failed pairing with " + joinStrings(candidates, ", ")
+                            + ": " + (lastEx != null ? lastEx.getMessage() : "link button not pressed"));
+                }
+                final String finalIp = winIp;
+                final String finalKey = winKey;
+                final String finalPin = winPin;
                 opsExec.submit(new Runnable() {
                     @Override public void run() {
                         if (huePairGen.get() != gen) return;
-                        cfg.hueBridgeIp = ip;
-                        cfg.hueAppKey = key;
-                        cfg.hueCertPinSha256 = pin;
+                        cfg.hueBridgeIp = finalIp;
+                        cfg.hueAppKey = finalKey;
+                        cfg.hueCertPinSha256 = finalPin;
                         cfg.saveAtomic(cfgFile);
+                        huePairStatus = "Paired with " + finalIp;
                         reinitHueClient();
                     }
                 }).get(3, TimeUnit.SECONDS);
-                return key;
+                return finalKey;
             }
 
             @Override

@@ -51,6 +51,9 @@ public final class CastClient {
     private static final String NS_MEDIA = "urn:x-cast:com.google.cast.media";
     private static final String SENDER_ID = "sender-hearthos-0";
     private static final String RECEIVER_ID = "receiver-0";
+    private static final String DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845";
+    private volatile String pendingLoadStreamUrl = null;
+    private volatile String pendingLoadStreamTitle = null;
 
     public static final class SpeakerInfo {
         public final String stableId;
@@ -424,9 +427,17 @@ public final class CastClient {
                 if (!transportId.isEmpty() && (!transportId.equals(connectedTransportId) || sessionOrTransportChanged)) {
                     connectedTransportId = transportId;
                     sendJson(transportId, NS_CONNECTION, new JSONObject().put("type", "CONNECT"));
-                    sendJson(transportId, NS_MEDIA, new JSONObject()
-                            .put("type", "GET_STATUS")
-                            .put("requestId", reqSeq.getAndIncrement()));
+                    String pendingUrl = pendingLoadStreamUrl;
+                    String pendingTitle = pendingLoadStreamTitle;
+                    if (pendingUrl != null && !pendingUrl.isEmpty()) {
+                        pendingLoadStreamUrl = null;
+                        pendingLoadStreamTitle = null;
+                        sendLoadMedia(transportId, pendingUrl, pendingTitle);
+                    } else {
+                        sendJson(transportId, NS_MEDIA, new JSONObject()
+                                .put("type", "GET_STATUS")
+                                .put("requestId", reqSeq.getAndIncrement()));
+                    }
                 }
                 return;
             }
@@ -524,6 +535,49 @@ public final class CastClient {
         if (!canControlReceiver()) return false;
         try { cmdExec.execute(new Runnable() { @Override public void run() { toggleMute(); } }); return true; }
         catch (Exception e) { return false; }
+    }
+
+    /** Launch Default Media Receiver (CC1AD845) and load a direct audio stream URL when speaker is idle. */
+    public boolean submitLaunchAndLoadUrlAsync(final String url, final String title) {
+        if (!canControlReceiver() || url == null || url.trim().isEmpty()) return false;
+        final String cleanUrl = url.trim();
+        final String cleanTitle = (title == null || title.trim().isEmpty()) ? "HearthOS Music" : title.trim();
+        try {
+            cmdExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        pendingLoadStreamUrl = cleanUrl;
+                        pendingLoadStreamTitle = cleanTitle;
+                        sendJson(RECEIVER_ID, NS_RECEIVER, new JSONObject()
+                                .put("type", "LAUNCH")
+                                .put("requestId", reqSeq.getAndIncrement())
+                                .put("appId", DEFAULT_MEDIA_RECEIVER_APP_ID));
+                    } catch (Exception ignored) {
+                        pendingLoadStreamUrl = null;
+                    }
+                }
+            });
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void sendLoadMedia(String transportId, String url, String title) throws Exception {
+        JSONObject meta = new JSONObject()
+                .put("metadataType", 3)
+                .put("title", title == null ? "HearthOS Music" : title);
+        JSONObject media = new JSONObject()
+                .put("contentId", url)
+                .put("streamType", "LIVE")
+                .put("contentType", "audio/mpeg")
+                .put("metadata", meta);
+        sendJson(transportId, NS_MEDIA, new JSONObject()
+                .put("type", "LOAD")
+                .put("requestId", reqSeq.getAndIncrement())
+                .put("autoplay", true)
+                .put("media", media));
     }
 
     public boolean playPause() {

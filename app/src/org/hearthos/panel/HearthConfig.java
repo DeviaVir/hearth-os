@@ -40,6 +40,14 @@ public final class HearthConfig {
     public volatile String mode = "heat";
     public volatile String preset = "schedule";
     public volatile double targetC = 21.0;
+    public volatile double workTargetC = 21.0;
+    public volatile double fallbackTargetC = 19.0;
+    public volatile int workStartMinute = 9 * 60;      // 09:00
+    public volatile int workEndMinute = 18 * 60;       // 18:00
+    public volatile boolean weekendWorkEnabled = false;
+    public volatile double learnedHeatRateCPerHr = 0.60; // Conservative hydronic underfloor starting rate
+    public volatile int earlyStartMaxLeadMin = 180;      // Up to 3h early-start lead for underfloor heating
+    public volatile double openWindowDropC = 1.2;        // Sharp drop threshold within 10 min
     public volatile double ecoTargetC = 18.5;
     public volatile double awayTargetC = 16.0;
     public volatile double frostProtectC = 7.0;
@@ -56,6 +64,10 @@ public final class HearthConfig {
     public volatile int activeBrightness = 150;
     public volatile int nightWakeBrightness = 28;
     public volatile int nightBrightness = 1;
+    public volatile boolean nightHoursEnabled = true;
+    public volatile int nightStartMinute = 23 * 60;      // 23:00
+    public volatile int nightEndMinute = 7 * 60 + 9;     // 07:09
+    public volatile int nightHoursBacklight = 0;         // True black screen-off during scheduled night hours
     public volatile float nightLuxThreshold = 8.0f;
     public volatile int sleepTimeoutSec = 45;
 
@@ -74,6 +86,9 @@ public final class HearthConfig {
     public volatile String castSpeakerName = "";
     public volatile String castStableId = "";
     public volatile String castPresets = "Chill Mix,Focus,Morning";
+    public volatile String musicWebhookUrl = "";
+    public volatile String musicWebhookToken = "";
+    public volatile String castDefaultStreamUrl = "";
 
     public volatile boolean otaAutoCheck = false;
     public volatile String otaManifestUrl = "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json";
@@ -97,6 +112,33 @@ public final class HearthConfig {
     public static double clampFinite(double v, double lo, double hi, double fallback) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return fallback;
         return Math.max(lo, Math.min(hi, v));
+    }
+
+    public static String formatMinute(int minuteOfDay) {
+        int m = Math.max(0, Math.min(1439, minuteOfDay));
+        return String.format(java.util.Locale.US, "%02d:%02d", m / 60, m % 60);
+    }
+
+    public static int parseMinute(String hhmm, int fallback) {
+        if (hhmm == null) return fallback;
+        String[] parts = hhmm.trim().split(":");
+        if (parts.length != 2) return fallback;
+        try {
+            int h = Integer.parseInt(parts[0].trim());
+            int m = Integer.parseInt(parts[1].trim());
+            if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+            return h * 60 + m;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    public static boolean isInMinuteWindow(int minuteOfDay, int startMin, int endMin) {
+        if (startMin == endMin) return false;
+        if (startMin < endMin) {
+            return minuteOfDay >= startMin && minuteOfDay < endMin;
+        }
+        return minuteOfDay >= startMin || minuteOfDay < endMin;
     }
 
     public void rotateApiToken() {
@@ -260,6 +302,14 @@ public final class HearthConfig {
                     cfg.preset = p;
                 }
                 cfg.targetC = clampFinite(j.optDouble("targetC", 21.0), 5.0, 30.0, 21.0);
+                cfg.workTargetC = clampFinite(j.optDouble("workTargetC", 21.0), 5.0, 30.0, 21.0);
+                cfg.fallbackTargetC = clampFinite(j.optDouble("fallbackTargetC", 19.0), 5.0, 30.0, 19.0);
+                cfg.workStartMinute = Math.max(0, Math.min(1439, j.optInt("workStartMinute", 9 * 60)));
+                cfg.workEndMinute = Math.max(0, Math.min(1439, j.optInt("workEndMinute", 18 * 60)));
+                cfg.weekendWorkEnabled = j.optBoolean("weekendWorkEnabled", false);
+                cfg.learnedHeatRateCPerHr = clampFinite(j.optDouble("learnedHeatRateCPerHr", 0.60), 0.25, 3.0, 0.60);
+                cfg.earlyStartMaxLeadMin = Math.max(15, Math.min(240, j.optInt("earlyStartMaxLeadMin", 180)));
+                cfg.openWindowDropC = clampFinite(j.optDouble("openWindowDropC", 1.2), 0.5, 4.0, 1.2);
                 cfg.ecoTargetC = clampFinite(j.optDouble("ecoTargetC", 18.5), 5.0, 28.0, 18.5);
                 cfg.awayTargetC = clampFinite(j.optDouble("awayTargetC", 16.0), 5.0, 25.0, 16.0);
                 cfg.frostProtectC = clampFinite(j.optDouble("frostProtectC", 7.0), 4.0, 15.0, 7.0);
@@ -273,9 +323,13 @@ public final class HearthConfig {
                 cfg.bleSensorMac = j.optString("bleSensorMac", "");
                 cfg.activeBrightness = Math.max(10, Math.min(255, j.optInt("activeBrightness", 150)));
                 cfg.nightWakeBrightness = Math.max(5, Math.min(80, j.optInt("nightWakeBrightness", 28)));
-                cfg.nightBrightness = Math.max(0, Math.min(10, j.optInt("nightBrightness", 1)));
+                cfg.nightBrightness = Math.max(0, Math.min(40, j.optInt("nightBrightness", 1)));
+                cfg.nightHoursEnabled = j.optBoolean("nightHoursEnabled", true);
+                cfg.nightStartMinute = Math.max(0, Math.min(1439, j.optInt("nightStartMinute", 23 * 60)));
+                cfg.nightEndMinute = Math.max(0, Math.min(1439, j.optInt("nightEndMinute", 7 * 60 + 9)));
+                cfg.nightHoursBacklight = Math.max(0, Math.min(20, j.optInt("nightHoursBacklight", 0)));
                 cfg.nightLuxThreshold = (float) clampFinite(j.optDouble("nightLuxThreshold", 8.0), 0.0, 200.0, 8.0);
-                cfg.sleepTimeoutSec = Math.max(15, Math.min(600, j.optInt("sleepTimeoutSec", 45)));
+                cfg.sleepTimeoutSec = Math.max(15, Math.min(3600, j.optInt("sleepTimeoutSec", 45)));
                 cfg.hueBridgeIp = j.optString("hueBridgeIp", "");
                 cfg.hueAppKey = j.optString("hueAppKey", "");
                 cfg.hueCertPinSha256 = j.optString("hueCertPinSha256", "");
@@ -289,6 +343,9 @@ public final class HearthConfig {
                 cfg.castSpeakerName = j.optString("castSpeakerName", "");
                 cfg.castStableId = j.optString("castStableId", "");
                 cfg.castPresets = j.optString("castPresets", cfg.castPresets);
+                cfg.musicWebhookUrl = j.optString("musicWebhookUrl", "");
+                cfg.musicWebhookToken = j.optString("musicWebhookToken", "");
+                cfg.castDefaultStreamUrl = j.optString("castDefaultStreamUrl", "");
                 cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", false);
                 cfg.otaManifestUrl = j.optString("otaManifestUrl", cfg.otaManifestUrl);
                 cfg.polarityKnown = true;
@@ -323,6 +380,8 @@ public final class HearthConfig {
             j.put("hueCertPinSha256", hueCertPinSha256);
             j.put("mqttUser", mqttUser);
             j.put("mqttPassword", mqttPassword);
+            j.put("musicWebhookUrl", musicWebhookUrl);
+            j.put("musicWebhookToken", musicWebhookToken);
             j.put("otaManifestUrl", otaManifestUrl);
         } catch (Exception ignored) {
         }
@@ -347,6 +406,16 @@ public final class HearthConfig {
             j.put("mode", mode);
             j.put("preset", preset);
             j.put("targetC", targetC);
+            j.put("workTargetC", workTargetC);
+            j.put("fallbackTargetC", fallbackTargetC);
+            j.put("workStartMinute", workStartMinute);
+            j.put("workEndMinute", workEndMinute);
+            j.put("workStart", formatMinute(workStartMinute));
+            j.put("workEnd", formatMinute(workEndMinute));
+            j.put("weekendWorkEnabled", weekendWorkEnabled);
+            j.put("learnedHeatRateCPerHr", learnedHeatRateCPerHr);
+            j.put("earlyStartMaxLeadMin", earlyStartMaxLeadMin);
+            j.put("openWindowDropC", openWindowDropC);
             j.put("ecoTargetC", ecoTargetC);
             j.put("awayTargetC", awayTargetC);
             j.put("frostProtectC", frostProtectC);
@@ -361,6 +430,12 @@ public final class HearthConfig {
             j.put("activeBrightness", activeBrightness);
             j.put("nightWakeBrightness", nightWakeBrightness);
             j.put("nightBrightness", nightBrightness);
+            j.put("nightHoursEnabled", nightHoursEnabled);
+            j.put("nightStartMinute", nightStartMinute);
+            j.put("nightEndMinute", nightEndMinute);
+            j.put("nightStart", formatMinute(nightStartMinute));
+            j.put("nightEnd", formatMinute(nightEndMinute));
+            j.put("nightHoursBacklight", nightHoursBacklight);
             j.put("nightLuxThreshold", nightLuxThreshold);
             j.put("sleepTimeoutSec", sleepTimeoutSec);
             j.put("hueBridgeIp", hueBridgeIp);
@@ -376,6 +451,9 @@ public final class HearthConfig {
             j.put("castSpeakerName", castSpeakerName);
             j.put("castStableId", castStableId);
             j.put("castPresets", castPresets);
+            j.put("musicWebhookUrl", stripUrlCredentials(musicWebhookUrl));
+            j.put("musicWebhookTokenSet", musicWebhookToken != null && !musicWebhookToken.isEmpty());
+            j.put("castDefaultStreamUrl", stripUrlCredentials(castDefaultStreamUrl));
             j.put("otaAutoCheck", otaAutoCheck);
             j.put("otaManifestUrl", stripUrlCredentials(otaManifestUrl));
         } catch (Exception ignored) {

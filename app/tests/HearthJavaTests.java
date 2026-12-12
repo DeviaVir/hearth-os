@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 503);
-        check("0.5.3".equals(vm.version) && vm.versionCode == 503, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 504);
+        check("0.5.4".equals(vm.version) && vm.versionCode == 504, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 504); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 505); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.3", "9.9.9"), pubKeyHex, 503); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.4", "9.9.9"), pubKeyHex, 504); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -342,6 +342,44 @@ public final class HearthJavaTests {
             check(roomTemp >= 14.0 && roomTemp <= 25.0, "24h Java soak temp out of bounds: " + roomTemp);
         }
         check(switchCount > 0 && switchCount < 120, "24h Java soak switchCount unreasonable: " + switchCount);
+
+        // 6g. v0.5.4: Night sleep schedule wraparound (23:00-07:09), working hours (21C/19C),
+        //     hydronic early-start + online heat-rate learning, and 10-min open-window detection!
+        check(!HearthConfig.isInMinuteWindow(22 * 60 + 59, 23 * 60, 7 * 60 + 9), "22:59 must be outside 23:00-07:09");
+        check(HearthConfig.isInMinuteWindow(23 * 60, 23 * 60, 7 * 60 + 9), "23:00 must be inside 23:00-07:09");
+        check(HearthConfig.isInMinuteWindow(2 * 60 + 30, 23 * 60, 7 * 60 + 9), "02:30 must be inside 23:00-07:09");
+        check(HearthConfig.isInMinuteWindow(7 * 60 + 8, 23 * 60, 7 * 60 + 9), "07:08 must be inside 23:00-07:09");
+        check(!HearthConfig.isInMinuteWindow(7 * 60 + 9, 23 * 60, 7 * 60 + 9), "07:09 must exit 23:00-07:09");
+
+        HearthConfig schedCfg = new HearthConfig();
+        schedCfg.preset = "schedule";
+        schedCfg.mode = "heat";
+        ThermostatEngine schedTe = new ThermostatEngine(schedCfg);
+        // Monday 11:00 -> working hours 21.0 C
+        schedTe.updateSensor(ThermostatEngine.SRC_BLE, 20.0, 100L);
+        ThermostatEngine.Decision dWork = schedTe.evaluate(100L, Calendar.MONDAY, 11 * 60);
+        check(Math.abs(dWork.activeTargetC - 21.0) < 0.01 && !dWork.earlyStartActive, "Work hours must target 21.0C");
+        // Saturday 11:00 -> weekend fallback 19.0 C
+        ThermostatEngine.Decision dWknd = schedTe.evaluate(110L, Calendar.SATURDAY, 11 * 60);
+        check(Math.abs(dWknd.activeTargetC - 19.0) < 0.01, "Weekend must fall back to 19.0C");
+        // Monday 07:30 with room at 19.0 C (needs +2.0 C @ 0.6 C/hr -> 180 min lead) -> early start active!
+        schedTe.updateSensor(ThermostatEngine.SRC_BLE, 19.0, 200L);
+        ThermostatEngine.Decision dEarly = schedTe.evaluate(200L, Calendar.MONDAY, 7 * 60 + 30);
+        check(dEarly.earlyStartActive && Math.abs(dEarly.activeTargetC - 21.0) < 0.01,
+                "Monday 07:30 at 19.0C must trigger adaptive early start to 21.0C");
+        // Online heat-rate learning: 30 min heating from 19.0 C -> 19.6 C (1.2 C/hr) adapts learnedHeatRateCPerHr upward
+        double beforeRate = schedCfg.learnedHeatRateCPerHr;
+        schedTe.confirmRelayState(true, 200L);
+        schedTe.updateSensor(ThermostatEngine.SRC_BLE, 19.0, 205L);
+        schedTe.evaluate(205L, Calendar.MONDAY, 7 * 60 + 30);
+        schedTe.updateSensor(ThermostatEngine.SRC_BLE, 19.6, 2005L);
+        schedTe.evaluate(2005L, Calendar.MONDAY, 8 * 60);
+        check(schedCfg.learnedHeatRateCPerHr > beforeRate,
+                "Online heat-rate learning must adapt upward from " + beforeRate + ", got " + schedCfg.learnedHeatRateCPerHr);
+        // Open-window detection: sharp 1.4 C drop within 5 min pauses heating
+        schedTe.updateSensor(ThermostatEngine.SRC_BLE, 18.1, 2305L);
+        ThermostatEngine.Decision dWin = schedTe.evaluate(2305L, Calendar.MONDAY, 8 * 60 + 5);
+        check(dWin.openWindowPaused, "Sharp 1.5C drop must trigger open-window pause!");
 
         // 7. LIVE HueBridgeClient <-> Python MockHueBridge + LIVE SSE push update!
         HueBridgeClient hue = new HueBridgeClient(hueBaseUrl, "");
