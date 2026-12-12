@@ -764,6 +764,12 @@ def install_app_and_debloat(
             if rc_seed != 0:
                 raise RuntimeError(f"Failed merging config/commissioning under app UID (rc={rc_seed}): {seed_out.strip()}")
 
+        # v0.5.1: Free port 8021 held by cloud.shelly.stargate right before launching HearthOS!
+        # Keep pm disable-user AFTER readiness succeeds so rollback restarts Stargate cleanly on any failure.
+        if not keep_stock_enabled:
+            adb.su_shell(f"am force-stop {STOCK_STARGATE_PKG} 2>/dev/null || true")
+            time.sleep(0.5)
+
         # Launch HearthOS and PROVE live app-UID readiness over ADB tcp:8021 BEFORE setting HOME / disabling Stargate!
         started_hearth = True
         adb.su_shell(f"am startservice -n {HEARTH_PKG}/.ThermostatService || true")
@@ -788,6 +794,8 @@ def install_app_and_debloat(
             if rc_d != 0:
                 raise RuntimeError(f"Failed to disable stock Stargate (rc={rc_d}): {d_out.strip()}")
             stock_disabled = True
+            # Keep stock iptables.rc port 80 -> 8021 LAN redirect active for HearthOS web portal
+            adb.su_shell("setprop cloud.shelly.websocket.running 1 2>/dev/null || true")
 
         return {
             "apk_installed": True,

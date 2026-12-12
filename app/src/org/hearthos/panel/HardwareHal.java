@@ -269,6 +269,12 @@ public final class HardwareHal {
             if (parts.length < 2) return null;
             double rawT = Double.parseDouble(parts[0]);
             double hum = Double.parseDouble(parts[1]);
+            // Live Shelly X1 sht3x_access returns integer millidegrees:millipercent (e.g. "22350:26180" -> 22.35C, 26.18%RH)
+            boolean isIntPair = parts[0].indexOf('.') < 0 && parts[1].indexOf('.') < 0;
+            if (isIntPair && (Math.abs(rawT) > 100.0 || hum > 100.0)) {
+                rawT /= 1000.0;
+                hum /= 1000.0;
+            }
             if (!HearthConfig.isFiniteInRange(rawT, -40.0, 85.0)
                     || !HearthConfig.isFiniteInRange(hum, 0.0, 100.0)) {
                 return null;

@@ -349,7 +349,24 @@ public final class ThermostatService extends Service implements SensorEventListe
         });
 
         apiServer = new LocalApiServer(8021, buildApiHandler());
-        try { apiServer.start(); } catch (Exception ignored) {}
+        try {
+            apiServer.start();
+        } catch (Exception firstErr) {
+            // Retry briefly if port 8021 is still releasing from stock Stargate cutover
+            opsExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    for (int attempt = 0; attempt < 6 && !stopped; attempt++) {
+                        try {
+                            Thread.sleep(1000L);
+                            apiServer.start();
+                            return;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            });
+        }
 
         hal.setBacklight(cfg.activeBrightness);
 

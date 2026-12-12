@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 500);
-        check("0.5.0".equals(vm.version) && vm.versionCode == 500, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 501);
+        check("0.5.1".equals(vm.version) && vm.versionCode == 501, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 501); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 502); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.0", "9.9.9"), pubKeyHex, 500); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.1", "9.9.9"), pubKeyHex, 501); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -161,10 +161,25 @@ public final class HearthJavaTests {
         check(npLoaded.configCorrupt && npLoaded.polarityKnown && npLoaded.relayInverted && "off".equals(npLoaded.mode),
                 "Pass-6 CRITICAL: non-boolean relayInverted:null MUST fault and keep commissioning relayInverted=true!");
 
-        // 5. HardwareHal: verified write/readback AND honest actuatorFault on unwritable path
+        // 5. HardwareHal: verified write/readback, live-X1 millidegree sht3x_access, AND honest actuatorFault
         HardwareHal hal = new HardwareHal(sysfsRoot);
         check(hal.setRelay0(true) && hal.getRelay0() && !hal.hasActuatorFault(), "Valid sysfs relay write failed");
         check(hal.writeSafeOff(false) && !hal.getRelay0(), "writeSafeOff failed");
+        // Live Shelly X1 sht3x_access returns integer millidegrees:millipercent (e.g. "22350:26180")
+        File milliSht = new File(tmpDir, "sht3x_milli");
+        Files.write(milliSht.toPath(), "22350:26180\n".getBytes(StandardCharsets.UTF_8));
+        HardwareHal milliHal = new HardwareHal(
+                new File(sysfsRoot, "sys/devices/platform/leds/red_enable"),
+                new File(sysfsRoot, "sys/devices/platform/leds-mt65xx/leds/lcd-backlight/brightness"),
+                milliSht,
+                new File(sysfsRoot, "sys/class/thermal/thermal_zone0/temp"));
+        HardwareHal.Sht3xReading mRead = milliHal.readSht3x();
+        check(mRead != null && Math.abs(mRead.rawTempC - 22.35) < 0.001 && Math.abs(mRead.humidityPct - 26.18) < 0.001,
+                "v0.5.1 live-X1 millidegree sht3x_access 22350:26180 parsing failed!");
+        Files.write(milliSht.toPath(), "-5200:42500\n".getBytes(StandardCharsets.UTF_8));
+        HardwareHal.Sht3xReading mNeg = milliHal.readSht3x();
+        check(mNeg != null && Math.abs(mNeg.rawTempC - (-5.20)) < 0.001 && Math.abs(mNeg.humidityPct - 42.50) < 0.001,
+                "v0.5.1 negative millidegree sht3x_access -5200:42500 parsing failed!");
         HardwareHal brokenHal = new HardwareHal("/nonexistent-hearth-sysfs-path");
         check(!brokenHal.setRelay0(true) && !brokenHal.getRelay0() && brokenHal.hasActuatorFault(),
                 "Failed sysfs write must NOT cache relay=true and must set actuatorFault");

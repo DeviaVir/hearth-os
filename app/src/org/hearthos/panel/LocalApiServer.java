@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -111,7 +112,9 @@ public final class LocalApiServer {
 
     public void start() throws Exception {
         if (running) return;
-        serverSocket = new ServerSocket(port);
+        serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
+        serverSocket.bind(new InetSocketAddress(port));
         pool = new ThreadPoolExecutor(
                 4, 4, 30L, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<Runnable>(8));
