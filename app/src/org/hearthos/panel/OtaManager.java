@@ -23,8 +23,8 @@ import java.security.MessageDigest;
  *   - Disables automatic redirects and explicitly validates every redirect hop against HTTPS/LAN policy.
  */
 public final class OtaManager {
-    public static final String CURRENT_VERSION = "0.5.4";
-    public static final int CURRENT_VERSION_CODE = 504;
+    public static final String CURRENT_VERSION = "0.5.5";
+    public static final int CURRENT_VERSION_CODE = 505;
     public static final String TARGET_HARDWARE = "SAWD-0A1XX10EU1";
     // Compile-time pinned Ed25519 release public key for DeviaVir/hearth-os
     public static final String PINNED_RELEASE_PUBKEY_HEX =
@@ -120,7 +120,13 @@ public final class OtaManager {
     }
 
     public VerifiedManifest checkForUpdate() throws Exception {
-        byte[] raw = httpGetBytesWithValidatedRedirects(cfg.otaManifestUrl, 8000, MAX_MANIFEST_BYTES);
+        return checkForUpdateFromUrl(cfg.otaManifestUrl);
+    }
+
+    public VerifiedManifest checkForUpdateFromUrl(String manifestUrl) throws Exception {
+        String targetUrl = (manifestUrl == null || manifestUrl.trim().isEmpty())
+                ? cfg.otaManifestUrl : manifestUrl.trim();
+        byte[] raw = httpGetBytesWithValidatedRedirects(targetUrl, 8000, MAX_MANIFEST_BYTES);
         return verifySignedManifestJson(
                 new String(raw, StandardCharsets.UTF_8), PINNED_RELEASE_PUBKEY_HEX, CURRENT_VERSION_CODE);
     }

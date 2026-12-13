@@ -36,6 +36,7 @@ class HueLight:
         return {
             "id": self.id,
             "type": "light",
+            "owner": {"rid": f"dev-{self.id}", "rtype": "device"},
             "metadata": {"name": self.name, "archetype": "sultan_bulb"},
             "on": {"on": self.on},
             "dimming": {"brightness": round(self.brightness, 1)},
@@ -84,7 +85,7 @@ class MockHueBridge:
                 "type": "room",
                 "metadata": {"name": "Living Room", "archetype": "living_room"},
                 "services": [{"rid": "grp-living", "rtype": "grouped_light"}],
-                "children": [{"rid": "light-ceiling", "rtype": "light"}, {"rid": "light-floor", "rtype": "light"}],
+                "children": [{"rid": "dev-light-ceiling", "rtype": "device"}, {"rid": "dev-light-floor", "rtype": "device"}],
             },
         }
         self.zones: Dict[str, dict] = {

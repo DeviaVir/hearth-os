@@ -49,6 +49,7 @@ public final class LocalApiServer {
         boolean onExternalTemp(double tempC);
         boolean onMediaCommand(JSONObject cmd);
         boolean onHueCommand(JSONObject cmd);
+        JSONObject onOtaCommand(JSONObject cmd) throws Exception;
     }
 
     private final int port;
@@ -316,6 +317,9 @@ public final class LocalApiServer {
                         return;
                     }
                     resp = handler.getStateJson();
+                } else if ("/api/ota".equals(path)) {
+                    JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
+                    resp = handler.onOtaCommand(j);
                 } else {
                     writeHttp(s.getOutputStream(), 404, "application/json", "{\"error\":\"not_found\"}");
                     return;

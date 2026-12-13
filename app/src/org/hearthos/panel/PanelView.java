@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -39,13 +40,22 @@ public final class PanelView extends View {
         void onQuickToggleRoomLights();
         void onToggleSleep();
         void onWake();
-        void onCycleNightHours();
-        void onCycleScheduleFeatures();
+        void onToggleNightHours();
+        void onAdjustNightStart(int deltaMin);
+        void onAdjustNightEnd(int deltaMin);
+        void onToggleWeekendWork();
+        void onAdjustWorkStart(int deltaMin);
+        void onAdjustWorkEnd(int deltaMin);
+        void onAdjustWorkTarget(double deltaC);
+        void onAdjustFallbackTarget(double deltaC);
+        void onToggleEarlyStart();
+        void onToggleOpenWindow();
+        void onRefreshCastSpeakers();
         void onPairDiscoveredHue(String preferredIp);
         void onToggleHueGroup(String groupId, boolean newState);
         void onToggleHueLight(String lightId, boolean newState);
         void onDimHueLight(String lightId, float brightness);
-        void onSetHueColorTemp(int mirek);
+        void onSetHueColorTemp(String groupId, int mirek);
         void onRecallHueScene(String sceneId);
         void onBindBleSensor(String mac);
         void onSelectCastSpeaker(CastClient.SpeakerInfo speaker);
@@ -108,12 +118,13 @@ public final class PanelView extends View {
             Collections.<CastClient.SpeakerInfo>emptyList(),
             "Chill Mix,Focus,Morning", "",
             true, "23:00", "07:09", false,
-            "09:00", "18:00", 21.0, 19.0, 0.60, true, true);
+            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true);
 
     private int activeTab = 0; // 0=Climate, 1=Lights, 2=Music, 3=Sensors, 4=System
+    private int systemPage = 0; // 0=Sleep & Heating Schedule, 1=OTA, Wi-Fi & API
     private int lightPage = 0;
     private int colorTempIdx = 1; // 0=2200K, 1=2700K, 2=3500K, 3=5000K
-    private int hueGroupIdx = 0;
+    private int hueGroupIdx = -1; // -1 = auto-select primary/roomName group!
     private String selectedHueBridgeIp = ""; // "" = auto-try all discovered Hue Bridges!
     private long tokenRevealUntilMonoMs = 0L;
     private long rotateConfirmUntilMonoMs = 0L;
@@ -193,12 +204,40 @@ public final class PanelView extends View {
 
     // Sensors & System: 4 clean 672x104 rows (y=132, 248, 364, 480)
     private final RectF[] listRows = new RectF[4];
-    private final RectF sysNightCfg = new RectF(24, 132, 468, 236);     // 444x104
-    private final RectF sysSleepNow = new RectF(484, 132, 696, 236);    // 212x104
-    private final RectF sysSchedCfg = new RectF(24, 248, 468, 352);     // 444x104
-    private final RectF sysWifiBtn = new RectF(484, 248, 696, 352);     // 212x104
-    private final RectF sysTokenReveal = new RectF(24, 480, 468, 584);  // 444x104
-    private final RectF sysTokenRotate = new RectF(484, 480, 696, 584); // 212x104
+    // System Page 0: Direct touchscreen custom Night Sleep & Office Heating Schedule editors (all >=104px tall!)
+    private final RectF sysNightToggle = new RectF(24, 132, 196, 236);   // 172x104
+    private final RectF sysNightStartMinus = new RectF(208, 132, 326, 236); // 118x104
+    private final RectF sysNightStartPlus = new RectF(326, 132, 444, 236);  // 118x104
+    private final RectF sysNightStartBox = new RectF(208, 132, 444, 236);
+    private final RectF sysNightEndMinus = new RectF(456, 132, 576, 236);   // 120x104
+    private final RectF sysNightEndPlus = new RectF(576, 132, 696, 236);    // 120x104
+    private final RectF sysNightEndBox = new RectF(456, 132, 696, 236);
+
+    private final RectF sysDaysToggle = new RectF(24, 248, 196, 352);    // 172x104
+    private final RectF sysWorkStartMinus = new RectF(208, 248, 326, 352);
+    private final RectF sysWorkStartPlus = new RectF(326, 248, 444, 352);
+    private final RectF sysWorkStartBox = new RectF(208, 248, 444, 352);
+    private final RectF sysWorkEndMinus = new RectF(456, 248, 576, 352);
+    private final RectF sysWorkEndPlus = new RectF(576, 248, 696, 352);
+    private final RectF sysWorkEndBox = new RectF(456, 248, 696, 352);
+
+    private final RectF sysWorkTempMinus = new RectF(24, 364, 188, 468);
+    private final RectF sysWorkTempPlus = new RectF(188, 364, 352, 468);
+    private final RectF sysWorkTempBox = new RectF(24, 364, 352, 468);
+    private final RectF sysFallTempMinus = new RectF(368, 364, 532, 468);
+    private final RectF sysFallTempPlus = new RectF(532, 364, 696, 468);
+    private final RectF sysFallTempBox = new RectF(368, 364, 696, 468);
+
+    private final RectF sysEarlyToggle = new RectF(24, 480, 236, 584);   // 212x104
+    private final RectF sysWindowToggle = new RectF(252, 480, 468, 584); // 216x104
+    private final RectF sysSleepNowP0 = new RectF(484, 480, 696, 584);   // 212x104
+
+    // System Page 1: OTA, Wi-Fi, Sleep, Bearer Token
+    private final RectF sysWifiBtn = new RectF(24, 248, 468, 352);       // 444x104
+    private final RectF sysSleepNowP1 = new RectF(484, 248, 696, 352);   // 212x104
+    private final RectF sysTokenReveal = new RectF(24, 364, 468, 468);   // 444x104
+    private final RectF sysTokenRotate = new RectF(484, 364, 696, 468);  // 212x104
+    private final RectF hdrSensorsSleep = new RectF(576, 20, 696, 116);  // 120x96
 
     // Bottom permanent 5-tab bar (y=600..696, 124x96 each)
     private final RectF[] tabRects = new RectF[5];
@@ -333,22 +372,6 @@ public final class PanelView extends View {
     // ---- Shared Header (y: 20..116, >=96 px touch targets) ----
 
     private void drawHeader(Canvas c) {
-        // Persistent top-right Room Lights Toggle (228x96 px) on EVERY awake tab
-        HueBridgeClient.GroupState primary = resolvePrimaryGroup();
-        boolean lightsOn = primary != null && primary.on;
-        boolean lightsPressed = "hdr_lights".equals(downTarget);
-        drawCard(c, hdrRoomLights, 22f,
-                lightsPressed ? COL_AMBER : (lightsOn ? COL_SELECTED : COL_SURFACE),
-                lightsOn ? COL_AMBER : COL_BORDER, lightsOn ? 2.5f : 1.5f);
-        drawBulbIcon(c, hdrRoomLights.left + 40f, hdrRoomLights.centerY(), 20f,
-                lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_MUTED));
-        pText.setTextAlign(Paint.Align.LEFT);
-        pText.setFakeBoldText(true);
-        pText.setTextSize(26f);
-        pText.setColor(lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_TEXT));
-        c.drawText(snap.huePaired ? (lightsOn ? "Lights ON" : "Lights") : "Pair Hue",
-                hdrRoomLights.left + 72f, hdrRoomLights.centerY() + 9f, pText);
-
         if (activeTab == 0) {
             // Room + HVAC Mode card (224x96)
             boolean modePressed = "hdr_mode".equals(downTarget);
@@ -362,7 +385,7 @@ public final class PanelView extends View {
             pText.setColor("off".equals(snap.mode) ? COL_MUTED : COL_AMBER);
             c.drawText("Mode: " + snap.mode.toUpperCase(Locale.US), hdrRoomMode.left + 18f, hdrRoomMode.top + 76f, pText);
 
-            // Quick shortcut buttons: 1-tap Music Pause/Play & Next when Cast active, else Night Sleep!
+            // Quick shortcut buttons: 1-tap Music Pause/Play & Next when Cast active, else Night Sleep + Clock
             CastClient.MediaSnapshot ms = snap.mediaSnap;
             boolean castActive = ms.connected && ("PLAYING".equals(ms.playerState) || "PAUSED".equals(ms.playerState));
             if (castActive) {
@@ -389,16 +412,34 @@ public final class PanelView extends View {
                 pText.setColor(COL_MUTED);
                 c.drawText(clockFmt.format(new Date()), hdrQuick2.centerX(), hdrQuick2.centerY() + 10f, pText);
             }
+
+            // Explicit 1-tap Room Lights Toggle Switch (clearly distinct from bottom Lights tab!)
+            HueBridgeClient.GroupState hdrGroup = resolvePrimaryGroup();
+            boolean lightsOn = hdrGroup != null && hdrGroup.on;
+            boolean lightsPressed = "hdr_lights".equals(downTarget);
+            drawCard(c, hdrRoomLights, 22f,
+                    lightsPressed ? COL_AMBER : (lightsOn ? COL_SELECTED : COL_SURFACE),
+                    lightsOn ? COL_AMBER : COL_BORDER, lightsOn ? 2.5f : 1.5f);
+            drawBulbIcon(c, hdrRoomLights.left + 32f, hdrRoomLights.centerY(), 18f,
+                    lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_MUTED));
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(22f);
+            pText.setColor(lightsPressed ? COL_BG : COL_TEXT);
+            String swTitle = snap.huePaired
+                    ? ((hdrGroup != null ? hdrGroup.name : snap.roomName) + " Lights")
+                    : "Philips Hue";
+            c.drawText(fitText(swTitle, 156f, pText), hdrRoomLights.left + 58f, hdrRoomLights.top + 42f, pText);
+            pText.setTextSize(20f);
+            pText.setColor(lightsPressed ? COL_BG : (lightsOn ? COL_AMBER : COL_MUTED));
+            String swSub = snap.huePaired ? (lightsOn ? "ON · Tap Off" : "OFF · Tap On") : "Tap to Pair";
+            c.drawText(swSub, hdrRoomLights.left + 58f, hdrRoomLights.top + 75f, pText);
         } else if (activeTab == 1) {
-            // Hue Group cycler (244x96) + Color Temp cycler (176x96)
+            // Hue Group cycler (244x96) + Color Temp cycler (176x96) + Selected Room Power switch (228x96)
             List<HueBridgeClient.GroupState> groups = snap.hueGroups;
-            String grpLabel = "Rooms";
-            boolean grpOn = false;
-            if (!groups.isEmpty()) {
-                HueBridgeClient.GroupState g = groups.get(hueGroupIdx % groups.size());
-                grpLabel = g.name;
-                grpOn = g.on;
-            }
+            HueBridgeClient.GroupState selGroup = resolveSelectedLightsGroup();
+            String grpLabel = selGroup != null ? selGroup.name : "Rooms";
+            boolean grpOn = selGroup != null && selGroup.on;
             drawCard(c, hdrHueGroup, 22f,
                     "hdr_hue_group".equals(downTarget) ? COL_SELECTED : COL_SURFACE,
                     grpOn ? COL_AMBER : COL_BORDER, 1.5f);
@@ -424,8 +465,24 @@ public final class PanelView extends View {
             pText.setTextSize(19f);
             pText.setColor(COL_MUTED);
             c.drawText("White Tone", hdrHueTemp.centerX(), hdrHueTemp.top + 74f, pText);
+
+            boolean lightsPressed = "hdr_lights".equals(downTarget);
+            drawCard(c, hdrRoomLights, 22f,
+                    lightsPressed ? COL_AMBER : (grpOn ? COL_SELECTED : COL_SURFACE),
+                    grpOn ? COL_AMBER : COL_BORDER, grpOn ? 2.5f : 1.5f);
+            drawBulbIcon(c, hdrRoomLights.left + 32f, hdrRoomLights.centerY(), 18f,
+                    lightsPressed ? COL_BG : (grpOn ? COL_AMBER : COL_MUTED));
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(22f);
+            pText.setColor(lightsPressed ? COL_BG : COL_TEXT);
+            c.drawText(snap.huePaired ? "Room Power" : "Philips Hue", hdrRoomLights.left + 58f, hdrRoomLights.top + 42f, pText);
+            pText.setTextSize(20f);
+            pText.setColor(lightsPressed ? COL_BG : (grpOn ? COL_AMBER : COL_MUTED));
+            c.drawText(snap.huePaired ? (grpOn ? "ALL ON" : "ALL OFF") : "Tap to Pair",
+                    hdrRoomLights.left + 58f, hdrRoomLights.top + 75f, pText);
         } else if (activeTab == 2) {
-            // Google Cast Speaker / Group selector (432x96)
+            // Google Cast Speaker / Group selector (432x96) + Refresh Speakers button (228x96)
             CastClient.MediaSnapshot ms = snap.mediaSnap;
             drawCard(c, hdrCastSpeaker, 22f,
                     "hdr_cast_spk".equals(downTarget) ? COL_SELECTED : COL_SURFACE,
@@ -444,20 +501,63 @@ public final class PanelView extends View {
                     ? ("Connected · " + (nSpk > 1 ? "Tap to switch (" + nSpk + ")" : "Cast v2 LAN"))
                     : (nSpk > 0 ? "Tap to connect (" + nSpk + " found)" : "Discovering Google Home...");
             c.drawText(sub, hdrCastSpeaker.left + 18f, hdrCastSpeaker.top + 76f, pText);
+
+            boolean refDown = "hdr_cast_refresh".equals(downTarget);
+            drawCard(c, hdrRoomLights, 22f, refDown ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(refDown ? COL_BG : COL_TEXT);
+            c.drawText("Refresh", hdrRoomLights.centerX(), hdrRoomLights.top + 44f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(refDown ? COL_BG : COL_MUTED);
+            c.drawText("Scan Speakers", hdrRoomLights.centerX(), hdrRoomLights.top + 74f, pText);
+        } else if (activeTab == 3) {
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(34f);
+            pText.setColor(COL_TEXT);
+            c.drawText("Sensors & BLE", 28f, 64f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(22f);
+            pText.setColor(COL_MUTED);
+            c.drawText(snap.roomName + " · " + clockFmt.format(new Date()), 28f, 98f, pText);
+
+            boolean ps = "hdr_sleep".equals(downTarget);
+            drawCard(c, hdrSensorsSleep, 22f, ps ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
+            drawMoonIcon(c, hdrSensorsSleep.centerX(), hdrSensorsSleep.top + 38f, 16f, ps ? COL_AMBER : COL_MUTED);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(ps ? COL_AMBER : COL_MUTED);
+            c.drawText("Sleep", hdrSensorsSleep.centerX(), hdrSensorsSleep.bottom - 14f, pText);
         } else {
             pText.setTextAlign(Paint.Align.LEFT);
             pText.setFakeBoldText(true);
             pText.setTextSize(34f);
             pText.setColor(COL_TEXT);
-            c.drawText(activeTab == 3 ? "Sensors & BLE" : "System", 28f, 64f, pText);
+            c.drawText("System", 28f, 64f, pText);
             pText.setFakeBoldText(false);
             pText.setTextSize(22f);
             pText.setColor(COL_MUTED);
-            c.drawText(snap.roomName + " · " + clockFmt.format(new Date()), 28f, 98f, pText);
+            c.drawText(systemPage == 0 ? "Sleep & Heating Hours" : "Updates, Wi-Fi & API", 28f, 98f, pText);
+
+            boolean pgDown = "hdr_sys_page".equals(downTarget);
+            drawCard(c, hdrRoomLights, 22f, pgDown ? COL_AMBER : COL_SELECTED, COL_AMBER, 2f);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(23f);
+            pText.setColor(pgDown ? COL_BG : COL_AMBER);
+            c.drawText(systemPage == 0 ? "Updates & API" : "Sleep & Hours", hdrRoomLights.centerX(), hdrRoomLights.top + 44f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(pgDown ? COL_BG : COL_TEXT);
+            c.drawText(systemPage == 0 ? "Page 1/2 · Next" : "Page 2/2 · Back", hdrRoomLights.centerX(), hdrRoomLights.top + 75f, pText);
         }
     }
 
-    // ---- Tab 0: Climate (152 px temp, 68 px target, 128x108 +/- buttons, subtle visual arc) ----
+    // ---- Tab 0: Climate (144 px temp, unmistakable live Heating/Standby pill, 2-line presets) ----
 
     private void drawClimateTab(Canvas c) {
         ThermostatEngine.Decision dec = snap.decision;
@@ -465,9 +565,9 @@ public final class PanelView extends View {
         boolean heating = dec.relayOn && !fault;
 
         drawCard(c, mainCard, 28f, fault ? COL_FAULT_BG : COL_CARD,
-                fault ? COL_FAULT : (heating ? COL_AMBER_DIM : COL_BORDER), fault ? 2.5f : 1.5f);
+                fault ? COL_FAULT : (heating ? COL_AMBER : COL_BORDER), (fault || heating) ? 2.5f : 1.5f);
 
-        // Clean NON-INTERACTIVE horizontal setpoint progress bar cleanly ABOVE the 152 px temperature (zero overlap!)
+        // Clean NON-INTERACTIVE horizontal setpoint progress bar ABOVE temperature (zero overlap)
         pFill.setStyle(Paint.Style.FILL);
         pFill.setColor(Color.parseColor("#1F1F24"));
         c.drawRoundRect(tempBarRect, 4f, 4f, pFill);
@@ -482,29 +582,62 @@ public final class PanelView extends View {
             c.drawRoundRect(new RectF(curX - 2.5f, tempBarRect.top - 4f, curX + 2.5f, tempBarRect.bottom + 4f), 2.5f, 2.5f, pFill);
         }
 
-        // 152 px primary current temperature (24+ px clear below progress bar; readable across 2-3 m!)
+        // 144 px primary current temperature (readable across 2-3 m)
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setFakeBoldText(false);
-        pText.setTextSize(152f);
+        pText.setTextSize(144f);
         pText.setColor(COL_TEXT);
         String curStr = dec.currentTempC != null ? String.format(Locale.US, "%.1f°", dec.currentTempC) : "--.-°";
-        c.drawText(curStr, 360f, 296f, pText);
+        c.drawText(curStr, 360f, 282f, pText);
 
-        // 34 px human-readable status + humidity (or bold fault banner)
-        pText.setFakeBoldText(fault || heating);
-        pText.setTextSize(fault ? 30f : 34f);
-        pText.setColor(fault ? COL_FAULT : (heating ? COL_AMBER : COL_MUTED));
-        String statusLine;
+        // Unmistakable high-contrast live action Status Pill (y=298..342)
+        RectF pill = new RectF(64f, 298f, 656f, 342f);
+        String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% RH", snap.humidityPct);
+        int pillBg;
+        int pillBorder;
+        int pillFg;
+        String pillText;
         if (fault) {
-            statusLine = humanFaultOrState();
+            pillBg = COL_FAULT_BG;
+            pillBorder = COL_FAULT;
+            pillFg = COL_FAULT;
+            pillText = humanFaultOrState();
+        } else if (heating) {
+            pillBg = COL_SELECTED;
+            pillBorder = COL_AMBER;
+            pillFg = COL_AMBER;
+            if (dec.earlyStartActive) {
+                pillText = "PREHEATING · Valve Open · Ready " + snap.workStart;
+            } else {
+                pillText = "HEATING NOW · Valve Open" + rh;
+            }
+        } else if (dec.openWindowPaused) {
+            pillBg = Color.parseColor("#0D232E");
+            pillBorder = Color.parseColor("#58C4E8");
+            pillFg = Color.parseColor("#58C4E8");
+            pillText = "OPEN WINDOW · Heating Paused" + rh;
+        } else if ("off".equals(dec.state)) {
+            pillBg = COL_SURFACE;
+            pillBorder = COL_BORDER;
+            pillFg = COL_MUTED;
+            pillText = "HEATING OFF · Frost Guard 7°" + rh;
         } else {
-            String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% RH", snap.humidityPct);
-            String manualTag = "manual".equals(snap.preset) ? " · Manual" : "";
-            statusLine = humanFaultOrState() + rh + manualTag;
+            pillBg = COL_SURFACE;
+            pillBorder = COL_BORDER;
+            pillFg = COL_TEXT;
+            pillText = "STANDBY · At Target" + rh;
         }
-        c.drawText(fitText(statusLine, 636f, pText), 360f, 342f, pText);
+        drawCard(c, pill, 22f, pillBg, pillBorder, (heating || fault) ? 2f : 1.5f);
+        pFill.setStyle(Paint.Style.FILL);
+        pFill.setColor(heating ? COL_AMBER : (fault ? COL_FAULT : (dec.openWindowPaused ? pillFg : COL_HEALTHY)));
+        c.drawCircle(pill.left + 26f, pill.centerY(), 7f, pFill);
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setFakeBoldText(heating || fault || dec.openWindowPaused);
+        pText.setTextSize(23f);
+        pText.setColor(pillFg);
+        c.drawText(fitText(pillText, pill.width() - 60f, pText), pill.centerX() + 10f, pill.centerY() + 8f, pText);
 
-        // Setpoint control row: 128x108 px [-]   68 px Target   128x108 px [+]
+        // Setpoint control row: 128x104 px [-]   64 px Target   128x104 px [+]
         boolean minusDown = "climate_minus".equals(downTarget);
         boolean plusDown = "climate_plus".equals(downTarget);
         drawCard(c, btnMinus, 26f, minusDown ? COL_AMBER : COL_SURFACE,
@@ -519,31 +652,47 @@ public final class PanelView extends View {
         pText.setColor(plusDown ? COL_BG : COL_TEXT);
         c.drawText("+", btnPlus.centerX(), btnPlus.centerY() + 21f, pText);
 
-        // 68 px target temperature + explicit preset/manual sub-label
+        // 64 px target temperature + explicit preset/manual sub-label
         pText.setFakeBoldText(true);
-        pText.setTextSize(68f);
+        pText.setTextSize(64f);
         pText.setColor(COL_AMBER);
-        c.drawText(String.format(Locale.US, "%.1f°", dec.activeTargetC), 360f, 422f, pText);
+        c.drawText(String.format(Locale.US, "%.1f°", dec.activeTargetC), 360f, 418f, pText);
 
         pText.setFakeBoldText(false);
-        pText.setTextSize(21f);
+        pText.setTextSize(20f);
         pText.setColor(COL_MUTED);
         String tgtSub = "TARGET · " + snap.preset.toUpperCase(Locale.US);
+        if ("schedule".equals(snap.preset)) {
+            tgtSub = "TARGET · SCHEDULE (" + snap.workStart + "–" + snap.workEnd + ")";
+        } else if ("manual".equals(snap.preset)) {
+            tgtSub = "TARGET · MANUAL HOLD";
+        }
         if (dec.openWindowPaused) tgtSub = "OPEN WINDOW PAUSED";
-        else if (dec.earlyStartActive) tgtSub = "EARLY START ACTIVE";
-        c.drawText(tgtSub, 360f, 454f, pText);
+        else if (dec.earlyStartActive) tgtSub = "EARLY START · TARGET " + String.format(Locale.US, "%.0f°", snap.workTargetC);
+        c.drawText(fitText(tgtSub, 356f, pText), 360f, 450f, pText);
 
-        // Secondary row: 4 x 156x96 px preset buttons
+        // Secondary row: 4 x 156x96 px self-explanatory 2-line preset buttons
+        String[] presetSubs = {
+                String.format(Locale.US, "%.0f° / %.0f°", snap.workTargetC, snap.fallbackTargetC),
+                String.format(Locale.US, "+2° (%.0f°) 1h", Math.min(30.0, snap.configuredTargetC + 2.0)),
+                String.format(Locale.US, "%.1f° Save", snap.ecoTargetC),
+                String.format(Locale.US, "%.1f° Low", snap.awayTargetC)
+        };
         for (int i = 0; i < 4; i++) {
             boolean active = presetNames[i].equals(snap.preset);
             boolean pressed = ("preset_" + i).equals(downTarget);
             drawCard(c, presetRects[i], 22f,
                     pressed ? COL_AMBER : (active ? COL_SELECTED : COL_SURFACE),
                     active ? COL_AMBER : COL_BORDER, active ? 2.5f : 1.5f);
-            pText.setFakeBoldText(active || pressed);
-            pText.setTextSize(26f);
-            pText.setColor(pressed ? COL_BG : (active ? COL_AMBER : COL_MUTED));
-            c.drawText(presetLabels[i], presetRects[i].centerX(), presetRects[i].centerY() + 9f, pText);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(24f);
+            pText.setColor(pressed ? COL_BG : (active ? COL_AMBER : COL_TEXT));
+            c.drawText(presetLabels[i], presetRects[i].centerX(), presetRects[i].top + 42f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(pressed ? COL_BG : (active ? COL_TEXT : COL_MUTED));
+            c.drawText(fitText(presetSubs[i], 140f, pText), presetRects[i].centerX(), presetRects[i].top + 74f, pText);
         }
     }
 
@@ -606,10 +755,21 @@ public final class PanelView extends View {
             return;
         }
 
-        List<HueBridgeClient.LightState> lights = snap.hueLights;
+        List<HueBridgeClient.LightState> lights = filteredLightsForSelectedGroup();
         int pageCount = Math.max(1, (lights.size() + 3) / 4);
         if (lightPage >= pageCount) lightPage = 0;
         int offset = lightPage * 4;
+
+        if (lights.isEmpty()) {
+            drawCard(c, mainCard, 28f, COL_CARD, COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(28f);
+            pText.setColor(COL_MUTED);
+            HueBridgeClient.GroupState sel = resolveSelectedLightsGroup();
+            String emptyMsg = (sel != null) ? ("No lights assigned to " + sel.name) : "No lights found";
+            c.drawText(fitText(emptyMsg, 620f, pText), 360f, 308f, pText);
+        }
 
         for (int i = 0; i < 4; i++) {
             if (offset + i >= lights.size()) continue;
@@ -657,8 +817,8 @@ public final class PanelView extends View {
             }
         }
 
-        // Secondary row: up to 4 favorite scenes (or 3 scenes + Page switcher if >4 lights)
-        List<HueBridgeClient.SceneState> scenes = snap.hueScenes;
+        // Secondary row: up to 4 scenes belonging to the selected room (or 3 scenes + Page switcher if >4 lights)
+        List<HueBridgeClient.SceneState> scenes = filteredScenesForSelectedGroup();
         int sceneSlots = pageCount > 1 ? 3 : 4;
         for (int i = 0; i < sceneSlots; i++) {
             if (i >= scenes.size()) continue;
@@ -841,45 +1001,71 @@ public final class PanelView extends View {
         }
     }
 
-    // ---- Tab 4: System (4 x 672x104 rows, 2-tap token rotation confirm) ----
+    // ---- Tab 4: System (Page 0 = Custom Sleep & Heating Hours, Page 1 = OTA, Wi-Fi & Token) ----
 
     private void drawSystemTab(Canvas c) {
-        // Row 0: Night Hours Sleep Schedule (left 444x104) + Sleep Now (right 212x104)
-        String nightDetail = snap.nightHoursEnabled
-                ? (snap.nightStart + "–" + snap.nightEnd + " · Screen Off (tap to cycle)")
-                : "Off · 45s idle dim (tap to enable)";
-        drawRow(c, sysNightCfg, "Night Sleep Hours", nightDetail,
-                snap.nightHoursEnabled ? COL_AMBER : COL_MUTED, "sys_night_cfg".equals(downTarget));
+        if (systemPage == 0) {
+            // Row 0: Night Sleep Toggle + Start/End 30-min Steppers
+            drawToggleTile(c, sysNightToggle, "Night Sleep",
+                    snap.nightHoursEnabled ? "ON · Screen Off" : "OFF · 45s Dim",
+                    snap.nightHoursEnabled, "sys_night_toggle".equals(downTarget));
+            drawStepperTile(c, sysNightStartBox, "Sleep Start", snap.nightStart,
+                    snap.nightHoursEnabled, "sys_ns_minus".equals(downTarget), "sys_ns_plus".equals(downTarget));
+            drawStepperTile(c, sysNightEndBox, "Wake Up", snap.nightEnd,
+                    snap.nightHoursEnabled, "sys_ne_minus".equals(downTarget), "sys_ne_plus".equals(downTarget));
+
+            // Row 1: Heating Schedule Days + Work Hours Start/End Steppers
+            drawToggleTile(c, sysDaysToggle, "Heat Days",
+                    snap.weekendWorkEnabled ? "Every Day" : "Mon–Fri",
+                    true, "sys_days_toggle".equals(downTarget));
+            drawStepperTile(c, sysWorkStartBox, "Office Start", snap.workStart,
+                    true, "sys_ws_minus".equals(downTarget), "sys_ws_plus".equals(downTarget));
+            drawStepperTile(c, sysWorkEndBox, "Office End", snap.workEnd,
+                    true, "sys_we_minus".equals(downTarget), "sys_we_plus".equals(downTarget));
+
+            // Row 2: Work Target & Fallback Target 0.5°C Steppers
+            drawStepperTile(c, sysWorkTempBox, "Office Work Temp",
+                    String.format(Locale.US, "%.1f°", snap.workTargetC),
+                    true, "sys_wt_minus".equals(downTarget), "sys_wt_plus".equals(downTarget));
+            drawStepperTile(c, sysFallTempBox, "Off-Hours Fallback",
+                    String.format(Locale.US, "%.1f°", snap.fallbackTargetC),
+                    true, "sys_ft_minus".equals(downTarget), "sys_ft_plus".equals(downTarget));
+
+            // Row 3: Adaptive Early Start + Open Window + Sleep Now
+            drawToggleTile(c, sysEarlyToggle, "Early Start",
+                    snap.earlyStartEnabled ? String.format(Locale.US, "ON · %.1f°/h", snap.learnedHeatRateCPerHr) : "OFF",
+                    snap.earlyStartEnabled, "sys_early_toggle".equals(downTarget));
+            drawToggleTile(c, sysWindowToggle, "Open Window",
+                    snap.openWindowEnabled ? "ON · Auto Pause" : "OFF",
+                    snap.openWindowEnabled, "sys_win_toggle".equals(downTarget));
+            boolean sleepDown = "sys_sleep".equals(downTarget);
+            drawCard(c, sysSleepNowP0, 22f, sleepDown ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(23f);
+            pText.setColor(sleepDown ? COL_BG : COL_TEXT);
+            c.drawText("Sleep Now", sysSleepNowP0.centerX(), sysSleepNowP0.top + 44f, pText);
+            pText.setFakeBoldText(false);
+            pText.setTextSize(19f);
+            pText.setColor(sleepDown ? COL_BG : COL_MUTED);
+            c.drawText("Blank Screen", sysSleepNowP0.centerX(), sysSleepNowP0.top + 76f, pText);
+            return;
+        }
+
+        // Page 1: Signed OTA Update, Wi-Fi + Sleep, Bearer Token, OpenClaw/API Info
+        drawRow(c, listRows[0], "Signed OTA Update (Ed25519)",
+                snap.otaStatus, snap.otaUpdateReady ? COL_AMBER : COL_MUTED,
+                "sys_ota".equals(downTarget) || snap.otaUpdateReady);
+
+        drawRow(c, sysWifiBtn, "Wi-Fi Settings",
+                "IP: " + snap.localIp + " · Port 8021", COL_MUTED, "sys_wifi".equals(downTarget));
         boolean sleepDown = "sys_sleep".equals(downTarget);
-        drawCard(c, sysSleepNow, 22f, sleepDown ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
+        drawCard(c, sysSleepNowP1, 22f, sleepDown ? COL_AMBER : COL_SURFACE, COL_BORDER, 1.5f);
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setFakeBoldText(true);
         pText.setTextSize(24f);
         pText.setColor(sleepDown ? COL_BG : COL_TEXT);
-        c.drawText("Sleep Now", sysSleepNow.centerX(), sysSleepNow.centerY() + 8f, pText);
-
-        // Row 1: Work Schedule + Early Start / Open Window (left 444x104) + Wi-Fi (right 212x104)
-        String schedDetail = String.format(Locale.US, "%s–%s %.0f°/%.0f° · Early:%s Win:%s",
-                snap.workStart, snap.workEnd, snap.workTargetC, snap.fallbackTargetC,
-                snap.earlyStartEnabled ? "ON" : "OFF", snap.openWindowEnabled ? "ON" : "OFF");
-        drawRow(c, sysSchedCfg, "Work Schedule & Window", schedDetail,
-                (snap.earlyStartEnabled || snap.openWindowEnabled) ? COL_HEALTHY : COL_MUTED,
-                "sys_sched_cfg".equals(downTarget));
-        boolean wifiDown = "sys_wifi".equals(downTarget);
-        drawCard(c, sysWifiBtn, 22f, wifiDown ? COL_SELECTED : COL_SURFACE, COL_BORDER, 1.5f);
-        pText.setTextAlign(Paint.Align.CENTER);
-        pText.setFakeBoldText(true);
-        pText.setTextSize(24f);
-        pText.setColor(COL_TEXT);
-        c.drawText("Wi-Fi", sysWifiBtn.centerX(), sysWifiBtn.top + 44f, pText);
-        pText.setFakeBoldText(false);
-        pText.setTextSize(18f);
-        pText.setColor(COL_MUTED);
-        c.drawText(fitText(snap.localIp, 192f, pText), sysWifiBtn.centerX(), sysWifiBtn.top + 78f, pText);
-
-        drawRow(c, listRows[2], "Signed OTA Update (Ed25519)",
-                snap.otaStatus, snap.otaUpdateReady ? COL_AMBER : COL_MUTED,
-                "sys_ota".equals(downTarget) || snap.otaUpdateReady);
+        c.drawText("Sleep Now", sysSleepNowP1.centerX(), sysSleepNowP1.centerY() + 8f, pText);
 
         long nowMs = SystemClock.elapsedRealtime();
         boolean revealed = nowMs < tokenRevealUntilMonoMs;
@@ -907,6 +1093,56 @@ public final class PanelView extends View {
         pText.setTextSize(24f);
         pText.setColor(rotDown ? COL_BG : (rotConfirm ? COL_FAULT : COL_TEXT));
         c.drawText(rotConfirm ? "Confirm?" : "Rotate", sysTokenRotate.centerX(), sysTokenRotate.centerY() + 8f, pText);
+
+        drawRow(c, listRows[3], "OpenClaw & Local LAN API",
+                "HearthOS v" + OtaManager.CURRENT_VERSION + " · Remote Config & Signed OTA Ready",
+                COL_HEALTHY, false);
+    }
+
+    private void drawToggleTile(Canvas c, RectF r, String title, String state, boolean active, boolean pressed) {
+        drawCard(c, r, 22f,
+                pressed ? COL_AMBER : (active ? COL_SELECTED : COL_SURFACE),
+                active ? COL_AMBER : COL_BORDER, active ? 2f : 1.5f);
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(22f);
+        pText.setColor(pressed ? COL_BG : COL_TEXT);
+        c.drawText(fitText(title, r.width() - 16f, pText), r.centerX(), r.top + 42f, pText);
+        pText.setFakeBoldText(false);
+        pText.setTextSize(19f);
+        pText.setColor(pressed ? COL_BG : (active ? COL_AMBER : COL_MUTED));
+        c.drawText(fitText(state, r.width() - 16f, pText), r.centerX(), r.top + 76f, pText);
+    }
+
+    private void drawStepperTile(
+            Canvas c, RectF r, String label, String value, boolean enabled, boolean minusDown, boolean plusDown) {
+        drawCard(c, r, 22f, COL_SURFACE, (minusDown || plusDown) ? COL_AMBER : COL_BORDER, 1.5f);
+        if (minusDown) {
+            pFill.setStyle(Paint.Style.FILL);
+            pFill.setColor(COL_SELECTED);
+            c.drawRoundRect(new RectF(r.left + 2f, r.top + 2f, r.centerX(), r.bottom - 2f), 20f, 20f, pFill);
+        } else if (plusDown) {
+            pFill.setStyle(Paint.Style.FILL);
+            pFill.setColor(COL_SELECTED);
+            c.drawRoundRect(new RectF(r.centerX(), r.top + 2f, r.right - 2f, r.bottom - 2f), 20f, 20f, pFill);
+        }
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setFakeBoldText(false);
+        pText.setTextSize(19f);
+        pText.setColor(COL_MUTED);
+        c.drawText(fitText(label, r.width() - 20f, pText), r.centerX(), r.top + 32f, pText);
+
+        pText.setFakeBoldText(true);
+        pText.setTextSize(28f);
+        pText.setColor(enabled ? COL_AMBER : COL_MUTED);
+        c.drawText(value, r.centerX(), r.top + 78f, pText);
+
+        pText.setFakeBoldText(true);
+        pText.setTextSize(34f);
+        pText.setColor(minusDown ? COL_AMBER : COL_TEXT);
+        c.drawText("−", r.left + 26f, r.top + 80f, pText);
+        pText.setColor(plusDown ? COL_AMBER : COL_TEXT);
+        c.drawText("+", r.right - 26f, r.top + 80f, pText);
     }
 
     private void drawRow(Canvas c, RectF r, String title, String detail, int detailColor, boolean highlight) {
@@ -984,9 +1220,10 @@ public final class PanelView extends View {
                 postDelayed(holdRepeatTask, HOLD_INITIAL_DELAY_MS);
             } else if (downTarget != null && downTarget.startsWith("light_dim_")) {
                 int slot = Integer.parseInt(downTarget.substring("light_dim_".length()));
+                List<HueBridgeClient.LightState> roomLights = filteredLightsForSelectedGroup();
                 int idx = lightPage * 4 + slot;
-                if (idx < snap.hueLights.size()) {
-                    HueBridgeClient.LightState l = snap.hueLights.get(idx);
+                if (idx < roomLights.size()) {
+                    HueBridgeClient.LightState l = roomLights.get(idx);
                     draggingLightId = l.id;
                     draggingLightPct = l.brightness;
                     draggingLightRect = lightDimRects[slot];
@@ -1099,10 +1336,9 @@ public final class PanelView extends View {
         for (int i = 0; i < 5; i++) {
             if (tabRects[i].contains(x, y)) return "tab_" + i;
         }
-        // Persistent room lights button
-        if (hdrRoomLights.contains(x, y)) return "hdr_lights";
 
         if (activeTab == 0) {
+            if (hdrRoomLights.contains(x, y)) return "hdr_lights";
             if (hdrRoomMode.contains(x, y)) return "hdr_mode";
             CastClient.MediaSnapshot ms = snap.mediaSnap;
             boolean castActive = ms.connected && ("PLAYING".equals(ms.playerState) || "PAUSED".equals(ms.playerState));
@@ -1118,6 +1354,7 @@ public final class PanelView extends View {
                 if (presetRects[i].contains(x, y)) return "preset_" + i;
             }
         } else if (activeTab == 1) {
+            if (hdrRoomLights.contains(x, y)) return "hdr_lights";
             if (hdrHueGroup.contains(x, y)) return "hdr_hue_group";
             if (hdrHueTemp.contains(x, y)) return "hdr_hue_temp";
             if (!snap.huePaired) {
@@ -1129,18 +1366,23 @@ public final class PanelView extends View {
                 if (huePairBtn.contains(x, y)) return "hue_pair";
                 return null;
             }
+            List<HueBridgeClient.LightState> roomLights = filteredLightsForSelectedGroup();
+            int offset = lightPage * 4;
             for (int i = 0; i < 4; i++) {
+                if (offset + i >= roomLights.size()) continue;
                 if (lightPowerRects[i].contains(x, y)) return "light_pwr_" + i;
                 if (lightDimRects[i].contains(x, y)) return "light_dim_" + i;
             }
-            int pageCount = Math.max(1, (snap.hueLights.size() + 3) / 4);
+            int pageCount = Math.max(1, (roomLights.size() + 3) / 4);
             int sceneSlots = pageCount > 1 ? 3 : 4;
+            List<HueBridgeClient.SceneState> roomScenes = filteredScenesForSelectedGroup();
             for (int i = 0; i < sceneSlots; i++) {
-                if (sceneRects[i].contains(x, y)) return "scene_" + i;
+                if (i < roomScenes.size() && sceneRects[i].contains(x, y)) return "scene_" + i;
             }
             if (pageCount > 1 && sceneRects[3].contains(x, y)) return "hue_page";
         } else if (activeTab == 2) {
             if (hdrCastSpeaker.contains(x, y)) return "hdr_cast_spk";
+            if (hdrRoomLights.contains(x, y)) return "hdr_cast_refresh";
             if (btnCastPrev.contains(x, y)) return "cast_prev";
             if (btnCastPlay.contains(x, y)) return "cast_play";
             if (btnCastNext.contains(x, y)) return "cast_next";
@@ -1151,19 +1393,39 @@ public final class PanelView extends View {
                 if (castPresetRects[i].contains(x, y)) return "cast_preset_" + i;
             }
         } else if (activeTab == 3) {
+            if (hdrSensorsSleep.contains(x, y)) return "hdr_sleep";
             if (listRows[2].contains(x, y) && !snap.bleSensors.isEmpty()) return "ble_row_0";
             if (listRows[3].contains(x, y)) {
                 if (!snap.boundBleMac.isEmpty()) return "ble_unbind";
                 if (snap.bleSensors.size() >= 2) return "ble_row_1";
             }
         } else if (activeTab == 4) {
-            if (sysNightCfg.contains(x, y)) return "sys_night_cfg";
-            if (sysSleepNow.contains(x, y)) return "sys_sleep";
-            if (sysSchedCfg.contains(x, y)) return "sys_sched_cfg";
-            if (sysWifiBtn.contains(x, y)) return "sys_wifi";
-            if (listRows[2].contains(x, y)) return "sys_ota";
-            if (sysTokenReveal.contains(x, y)) return "sys_token_reveal";
-            if (sysTokenRotate.contains(x, y)) return "sys_token_rotate";
+            if (hdrRoomLights.contains(x, y)) return "hdr_sys_page";
+            if (systemPage == 0) {
+                if (sysNightToggle.contains(x, y)) return "sys_night_toggle";
+                if (sysNightStartMinus.contains(x, y)) return "sys_ns_minus";
+                if (sysNightStartPlus.contains(x, y)) return "sys_ns_plus";
+                if (sysNightEndMinus.contains(x, y)) return "sys_ne_minus";
+                if (sysNightEndPlus.contains(x, y)) return "sys_ne_plus";
+                if (sysDaysToggle.contains(x, y)) return "sys_days_toggle";
+                if (sysWorkStartMinus.contains(x, y)) return "sys_ws_minus";
+                if (sysWorkStartPlus.contains(x, y)) return "sys_ws_plus";
+                if (sysWorkEndMinus.contains(x, y)) return "sys_we_minus";
+                if (sysWorkEndPlus.contains(x, y)) return "sys_we_plus";
+                if (sysWorkTempMinus.contains(x, y)) return "sys_wt_minus";
+                if (sysWorkTempPlus.contains(x, y)) return "sys_wt_plus";
+                if (sysFallTempMinus.contains(x, y)) return "sys_ft_minus";
+                if (sysFallTempPlus.contains(x, y)) return "sys_ft_plus";
+                if (sysEarlyToggle.contains(x, y)) return "sys_early_toggle";
+                if (sysWindowToggle.contains(x, y)) return "sys_win_toggle";
+                if (sysSleepNowP0.contains(x, y)) return "sys_sleep";
+            } else {
+                if (listRows[0].contains(x, y)) return "sys_ota";
+                if (sysWifiBtn.contains(x, y)) return "sys_wifi";
+                if (sysSleepNowP1.contains(x, y)) return "sys_sleep";
+                if (sysTokenReveal.contains(x, y)) return "sys_token_reveal";
+                if (sysTokenRotate.contains(x, y)) return "sys_token_rotate";
+            }
         }
         return null;
     }
@@ -1178,8 +1440,15 @@ public final class PanelView extends View {
             return;
         }
         if ("hdr_lights".equals(id)) {
-            if (snap.huePaired) actions.onQuickToggleRoomLights();
-            else activeTab = 1;
+            if (!snap.huePaired) {
+                activeTab = 1;
+            } else if (activeTab == 1) {
+                HueBridgeClient.GroupState sel = resolveSelectedLightsGroup();
+                if (sel != null) actions.onToggleHueGroup(sel.groupId, !sel.on);
+                else actions.onQuickToggleRoomLights();
+            } else {
+                actions.onQuickToggleRoomLights();
+            }
         } else if ("hdr_mode".equals(id)) {
             actions.onCycleMode();
         } else if ("hdr_sleep".equals(id) || "sys_sleep".equals(id)) {
@@ -1206,31 +1475,35 @@ public final class PanelView extends View {
             }
         } else if ("hdr_hue_group".equals(id)) {
             if (snap.hueGroups.size() > 1) {
-                // Switch selected room cleanly WITHOUT accidentally toggling another room's lights!
-                hueGroupIdx = (hueGroupIdx + 1) % snap.hueGroups.size();
+                int curIdx = resolveSelectedLightsGroupIndex();
+                hueGroupIdx = (curIdx + 1) % snap.hueGroups.size();
+                lightPage = 0;
             } else if (snap.hueGroups.size() == 1) {
                 HueBridgeClient.GroupState g = snap.hueGroups.get(0);
                 actions.onToggleHueGroup(g.groupId, !g.on);
             }
         } else if ("hdr_hue_temp".equals(id)) {
             colorTempIdx = (colorTempIdx + 1) % colorTempMireks.length;
-            HueBridgeClient.GroupState pg = resolvePrimaryGroup();
-            // Bedroom safety: only change color temp if lights are currently ON (never blast OFF room!)
-            if (pg != null && pg.on) {
-                actions.onSetHueColorTemp(colorTempMireks[colorTempIdx]);
+            HueBridgeClient.GroupState sel = resolveSelectedLightsGroup();
+            // Bedroom safety: only change color temp if the selected room's lights are currently ON!
+            if (sel != null && sel.on) {
+                actions.onSetHueColorTemp(sel.groupId, colorTempMireks[colorTempIdx]);
             }
         } else if (id.startsWith("light_pwr_")) {
             int slot = Integer.parseInt(id.substring(10));
+            List<HueBridgeClient.LightState> roomLights = filteredLightsForSelectedGroup();
             int idx = lightPage * 4 + slot;
-            if (idx < snap.hueLights.size()) {
-                HueBridgeClient.LightState l = snap.hueLights.get(idx);
+            if (idx < roomLights.size()) {
+                HueBridgeClient.LightState l = roomLights.get(idx);
                 actions.onToggleHueLight(l.id, !l.on);
             }
         } else if (id.startsWith("scene_")) {
             int idx = Integer.parseInt(id.substring(6));
-            if (idx < snap.hueScenes.size()) actions.onRecallHueScene(snap.hueScenes.get(idx).id);
+            List<HueBridgeClient.SceneState> roomScenes = filteredScenesForSelectedGroup();
+            if (idx < roomScenes.size()) actions.onRecallHueScene(roomScenes.get(idx).id);
         } else if ("hue_page".equals(id)) {
-            int pageCount = Math.max(1, (snap.hueLights.size() + 3) / 4);
+            List<HueBridgeClient.LightState> roomLights = filteredLightsForSelectedGroup();
+            int pageCount = Math.max(1, (roomLights.size() + 3) / 4);
             lightPage = (lightPage + 1) % pageCount;
         } else if ("hdr_cast_spk".equals(id)) {
             List<CastClient.SpeakerInfo> spks = snap.castSpeakers;
@@ -1278,10 +1551,42 @@ public final class PanelView extends View {
                 pendingBindMac = "";
                 bindConfirmUntilMonoMs = now + CONFIRM_WINDOW_MS;
             }
-        } else if ("sys_night_cfg".equals(id)) {
-            actions.onCycleNightHours();
-        } else if ("sys_sched_cfg".equals(id)) {
-            actions.onCycleScheduleFeatures();
+        } else if ("hdr_cast_refresh".equals(id)) {
+            actions.onRefreshCastSpeakers();
+        } else if ("hdr_sys_page".equals(id)) {
+            systemPage = (systemPage == 0) ? 1 : 0;
+        } else if ("sys_night_toggle".equals(id)) {
+            actions.onToggleNightHours();
+        } else if ("sys_ns_minus".equals(id)) {
+            actions.onAdjustNightStart(-30);
+        } else if ("sys_ns_plus".equals(id)) {
+            actions.onAdjustNightStart(+30);
+        } else if ("sys_ne_minus".equals(id)) {
+            actions.onAdjustNightEnd(-30);
+        } else if ("sys_ne_plus".equals(id)) {
+            actions.onAdjustNightEnd(+30);
+        } else if ("sys_days_toggle".equals(id)) {
+            actions.onToggleWeekendWork();
+        } else if ("sys_ws_minus".equals(id)) {
+            actions.onAdjustWorkStart(-30);
+        } else if ("sys_ws_plus".equals(id)) {
+            actions.onAdjustWorkStart(+30);
+        } else if ("sys_we_minus".equals(id)) {
+            actions.onAdjustWorkEnd(-30);
+        } else if ("sys_we_plus".equals(id)) {
+            actions.onAdjustWorkEnd(+30);
+        } else if ("sys_wt_minus".equals(id)) {
+            actions.onAdjustWorkTarget(-0.5);
+        } else if ("sys_wt_plus".equals(id)) {
+            actions.onAdjustWorkTarget(+0.5);
+        } else if ("sys_ft_minus".equals(id)) {
+            actions.onAdjustFallbackTarget(-0.5);
+        } else if ("sys_ft_plus".equals(id)) {
+            actions.onAdjustFallbackTarget(+0.5);
+        } else if ("sys_early_toggle".equals(id)) {
+            actions.onToggleEarlyStart();
+        } else if ("sys_win_toggle".equals(id)) {
+            actions.onToggleOpenWindow();
         } else if ("sys_wifi".equals(id)) {
             actions.onOpenWifiSettings();
         } else if ("sys_ota".equals(id)) {
@@ -1341,7 +1646,60 @@ public final class PanelView extends View {
                 if (snap.huePrimaryGroupId.equals(g.groupId)) return g;
             }
         }
+        if (snap.roomName != null && !snap.roomName.trim().isEmpty()) {
+            for (HueBridgeClient.GroupState g : groups) {
+                if (snap.roomName.trim().equalsIgnoreCase(g.name)) return g;
+            }
+        }
         return groups.get(0);
+    }
+
+    private int resolveSelectedLightsGroupIndex() {
+        List<HueBridgeClient.GroupState> groups = snap.hueGroups;
+        if (groups.isEmpty()) return -1;
+        if (hueGroupIdx >= 0 && hueGroupIdx < groups.size()) return hueGroupIdx;
+        HueBridgeClient.GroupState primary = resolvePrimaryGroup();
+        if (primary != null) {
+            for (int i = 0; i < groups.size(); i++) {
+                if (groups.get(i).groupId.equals(primary.groupId)) return i;
+            }
+        }
+        return 0;
+    }
+
+    private HueBridgeClient.GroupState resolveSelectedLightsGroup() {
+        int idx = resolveSelectedLightsGroupIndex();
+        return idx >= 0 && idx < snap.hueGroups.size() ? snap.hueGroups.get(idx) : null;
+    }
+
+    private List<HueBridgeClient.LightState> filteredLightsForSelectedGroup() {
+        HueBridgeClient.GroupState sel = resolveSelectedLightsGroup();
+        if (sel == null || !sel.hasChildrenMetadata) {
+            return snap.hueLights;
+        }
+        List<HueBridgeClient.LightState> out = new ArrayList<>();
+        for (HueBridgeClient.LightState l : snap.hueLights) {
+            if (sel.lightIds.contains(l.id)) {
+                out.add(l);
+            }
+        }
+        return out;
+    }
+
+    private List<HueBridgeClient.SceneState> filteredScenesForSelectedGroup() {
+        HueBridgeClient.GroupState sel = resolveSelectedLightsGroup();
+        if (sel == null || sel.resourceId.isEmpty()) {
+            return snap.hueScenes;
+        }
+        boolean anyTagged = false;
+        List<HueBridgeClient.SceneState> out = new ArrayList<>();
+        for (HueBridgeClient.SceneState s : snap.hueScenes) {
+            if (!s.groupRid.isEmpty()) anyTagged = true;
+            if (sel.resourceId.equals(s.groupRid)) {
+                out.add(s);
+            }
+        }
+        return anyTagged ? out : snap.hueScenes;
     }
 
     private static String[] parsePresets(String csv) {

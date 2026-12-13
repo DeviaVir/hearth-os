@@ -17,8 +17,10 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -42,29 +44,47 @@ public final class HueBridgeClient {
         public final boolean on;
         public final float brightness;
         public final int mirek;
+        public final String ownerDeviceId;
 
         public LightState(String id, String name, boolean on, float brightness, int mirek) {
+            this(id, name, on, brightness, mirek, "");
+        }
+
+        public LightState(String id, String name, boolean on, float brightness, int mirek, String ownerDeviceId) {
             this.id = id;
             this.name = name;
             this.on = on;
             this.brightness = brightness;
             this.mirek = mirek;
+            this.ownerDeviceId = ownerDeviceId == null ? "" : ownerDeviceId;
         }
     }
 
     public static final class GroupState {
         public final String groupId;
+        public final String resourceId;
         public final String name;
         public final boolean isZone;
         public final boolean on;
         public final float brightness;
+        public final Set<String> lightIds;
+        public final boolean hasChildrenMetadata;
 
         public GroupState(String groupId, String name, boolean isZone, boolean on, float brightness) {
+            this(groupId, "", name, isZone, on, brightness, Collections.<String>emptySet(), false);
+        }
+
+        public GroupState(
+                String groupId, String resourceId, String name, boolean isZone, boolean on, float brightness,
+                Set<String> lightIds, boolean hasChildrenMetadata) {
             this.groupId = groupId;
+            this.resourceId = resourceId == null ? "" : resourceId;
             this.name = name;
             this.isZone = isZone;
             this.on = on;
             this.brightness = brightness;
+            this.lightIds = Collections.unmodifiableSet(new LinkedHashSet<>(lightIds));
+            this.hasChildrenMetadata = hasChildrenMetadata;
         }
     }
 
@@ -72,11 +92,17 @@ public final class HueBridgeClient {
         public final String id;
         public final String name;
         public final boolean active;
+        public final String groupRid;
 
         public SceneState(String id, String name, boolean active) {
+            this(id, name, active, "");
+        }
+
+        public SceneState(String id, String name, boolean active, String groupRid) {
             this.id = id;
             this.name = name;
             this.active = active;
+            this.groupRid = groupRid == null ? "" : groupRid;
         }
     }
 
@@ -152,6 +178,7 @@ public final class HueBridgeClient {
         String lightJson = request("GET", "/clip/v2/resource/light", null);
         JSONArray lData = new JSONObject(lightJson).getJSONArray("data");
         List<LightState> nextLights = new ArrayList<>();
+        Map<String, List<String>> deviceToLights = new HashMap<>();
         for (int i = 0; i < lData.length(); i++) {
             JSONObject o = lData.getJSONObject(i);
             String id = o.getString("id");
@@ -162,7 +189,17 @@ public final class HueBridgeClient {
                     ? (float) o.optJSONObject("dimming").optDouble("brightness", 50.0) : 50.0f;
             int mirek = o.optJSONObject("color_temperature") != null
                     ? o.optJSONObject("color_temperature").optInt("mirek", 350) : 350;
-            nextLights.add(new LightState(id, name, on, bri, mirek));
+            String ownerDev = o.optJSONObject("owner") != null
+                    ? o.optJSONObject("owner").optString("rid", "") : "";
+            nextLights.add(new LightState(id, name, on, bri, mirek, ownerDev));
+            if (!ownerDev.isEmpty()) {
+                List<String> list = deviceToLights.get(ownerDev);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    deviceToLights.put(ownerDev, list);
+                }
+                list.add(id);
+            }
         }
 
         Map<String, JSONObject> grpMap = new HashMap<>();
@@ -175,8 +212,8 @@ public final class HueBridgeClient {
         } catch (Exception ignored) {
         }
         List<GroupState> nextGroups = new ArrayList<>();
-        loadRoomsOrZones("/clip/v2/resource/room", false, grpMap, nextGroups);
-        loadRoomsOrZones("/clip/v2/resource/zone", true, grpMap, nextGroups);
+        loadRoomsOrZones("/clip/v2/resource/room", false, grpMap, deviceToLights, nextGroups);
+        loadRoomsOrZones("/clip/v2/resource/zone", true, grpMap, deviceToLights, nextGroups);
 
         String sceneJson = request("GET", "/clip/v2/resource/scene", null);
         JSONArray sData = new JSONObject(sceneJson).getJSONArray("data");
@@ -188,7 +225,9 @@ public final class HueBridgeClient {
                     ? o.optJSONObject("metadata").optString("name", id) : id;
             boolean active = o.optJSONObject("status") != null
                     && "static".equals(o.optJSONObject("status").optString("active"));
-            nextScenes.add(new SceneState(id, name, active));
+            String grpRid = o.optJSONObject("group") != null
+                    ? o.optJSONObject("group").optString("rid", "") : "";
+            nextScenes.add(new SceneState(id, name, active, grpRid));
         }
 
         this.groups = Collections.unmodifiableList(nextGroups);
@@ -200,13 +239,34 @@ public final class HueBridgeClient {
         }
     }
 
-    private void loadRoomsOrZones(String endpoint, boolean isZone, Map<String, JSONObject> grpMap, List<GroupState> out) {
+    private void loadRoomsOrZones(
+            String endpoint, boolean isZone, Map<String, JSONObject> grpMap,
+            Map<String, List<String>> deviceToLights, List<GroupState> out) {
         try {
             JSONArray arr = new JSONObject(request("GET", endpoint, null)).getJSONArray("data");
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
+                String resourceId = o.optString("id", "");
                 String name = o.optJSONObject("metadata") != null
-                        ? o.optJSONObject("metadata").optString("name", o.getString("id")) : o.getString("id");
+                        ? o.optJSONObject("metadata").optString("name", resourceId) : resourceId;
+                JSONArray children = o.optJSONArray("children");
+                boolean hasChildren = (children != null);
+                Set<String> memberLights = new LinkedHashSet<>();
+                if (children != null) {
+                    for (int c = 0; c < children.length(); c++) {
+                        JSONObject ch = children.optJSONObject(c);
+                        if (ch == null) continue;
+                        String rid = ch.optString("rid", "");
+                        String rtype = ch.optString("rtype", "");
+                        if (rid.isEmpty()) continue;
+                        if ("light".equals(rtype)) {
+                            memberLights.add(rid);
+                        } else if ("device".equals(rtype)) {
+                            List<String> devLights = deviceToLights.get(rid);
+                            if (devLights != null) memberLights.addAll(devLights);
+                        }
+                    }
+                }
                 JSONArray svcs = o.optJSONArray("services");
                 if (svcs == null) continue;
                 for (int j = 0; j < svcs.length(); j++) {
@@ -217,7 +277,7 @@ public final class HueBridgeClient {
                         boolean on = g != null && g.optJSONObject("on") != null && g.optJSONObject("on").optBoolean("on", false);
                         float bri = g != null && g.optJSONObject("dimming") != null
                                 ? (float) g.optJSONObject("dimming").optDouble("brightness", 50.0) : 50.0f;
-                        out.add(new GroupState(gid, name, isZone, on, bri));
+                        out.add(new GroupState(gid, resourceId, name, isZone, on, bri, memberLights, hasChildren));
                     }
                 }
             }
@@ -325,7 +385,7 @@ public final class HueBridgeClient {
                                 boolean on = item.has("on") ? item.getJSONObject("on").optBoolean("on", l.on) : l.on;
                                 float bri = item.has("dimming") ? (float) item.getJSONObject("dimming").optDouble("brightness", l.brightness) : l.brightness;
                                 int mir = item.has("color_temperature") ? item.getJSONObject("color_temperature").optInt("mirek", l.mirek) : l.mirek;
-                                nextLights.set(k, new LightState(l.id, l.name, on, bri, mir));
+                                nextLights.set(k, new LightState(l.id, l.name, on, bri, mir, l.ownerDeviceId));
                                 changed = true;
                             }
                         }
@@ -335,7 +395,8 @@ public final class HueBridgeClient {
                             if (g.groupId.equals(id)) {
                                 boolean on = item.has("on") ? item.getJSONObject("on").optBoolean("on", g.on) : g.on;
                                 float bri = item.has("dimming") ? (float) item.getJSONObject("dimming").optDouble("brightness", g.brightness) : g.brightness;
-                                nextGroups.set(k, new GroupState(g.groupId, g.name, g.isZone, on, bri));
+                                nextGroups.set(k, new GroupState(
+                                        g.groupId, g.resourceId, g.name, g.isZone, on, bri, g.lightIds, g.hasChildrenMetadata));
                                 changed = true;
                             }
                         }

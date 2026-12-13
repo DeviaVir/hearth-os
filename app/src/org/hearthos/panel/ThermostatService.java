@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -110,6 +111,10 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final String workEnd;
         public final double workTargetC;
         public final double fallbackTargetC;
+        public final boolean weekendWorkEnabled;
+        public final double ecoTargetC;
+        public final double awayTargetC;
+        public final double configuredTargetC;
         public final double learnedHeatRateCPerHr;
         public final boolean earlyStartEnabled;
         public final boolean openWindowEnabled;
@@ -131,6 +136,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 String castPresets, String musicActionStatus,
                 boolean nightHoursEnabled, String nightStart, String nightEnd, boolean inNightHours,
                 String workStart, String workEnd, double workTargetC, double fallbackTargetC,
+                boolean weekendWorkEnabled, double ecoTargetC, double awayTargetC, double configuredTargetC,
                 double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled) {
             this.seq = seq;
             this.roomName = roomName;
@@ -172,6 +178,10 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.workEnd = workEnd;
             this.workTargetC = workTargetC;
             this.fallbackTargetC = fallbackTargetC;
+            this.weekendWorkEnabled = weekendWorkEnabled;
+            this.ecoTargetC = ecoTargetC;
+            this.awayTargetC = awayTargetC;
+            this.configuredTargetC = configuredTargetC;
             this.learnedHeatRateCPerHr = learnedHeatRateCPerHr;
             this.earlyStartEnabled = earlyStartEnabled;
             this.openWindowEnabled = openWindowEnabled;
@@ -244,6 +254,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile List<HueBridgeClient.GroupState> lastHueGroups = Collections.emptyList();
     private volatile List<HueBridgeClient.LightState> lastHueLights = Collections.emptyList();
     private volatile List<HueBridgeClient.SceneState> lastHueScenes = Collections.emptyList();
+    private final LinkedHashMap<String, CastClient.SpeakerInfo> stickyCastSpeakers = new LinkedHashMap<>();
     private volatile List<CastClient.SpeakerInfo> lastCastSpeakers = Collections.emptyList();
     private volatile CastClient.MediaSnapshot lastMediaSnap =
             CastClient.MediaSnapshot.disconnected("No Speaker", "", 8009);
@@ -290,6 +301,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         thermostat = new ThermostatEngine(cfg);
         otaManager = new OtaManager(cfg, getFilesDir());
         lastMediaSnap = CastClient.MediaSnapshot.disconnected(cfg.castSpeakerName, cfg.castHost, cfg.castPort);
+        rememberConfiguredCastSpeaker();
 
         Boolean initPhys = hal.readRelay0Confirmed();
         if (initPhys != null && cfg.polarityKnown) {
@@ -358,7 +370,7 @@ public final class ThermostatService extends Service implements SensorEventListe
 
             @Override
             public void onCastSpeakersUpdated(final List<CastClient.SpeakerInfo> speakers) {
-                lastCastSpeakers = speakers;
+                mergeStickyCastSpeakers(speakers);
                 // M18: Reconcile dynamic Speaker Group ports strictly by stableId (fallback name only if unset)
                 if (!cfg.castHost.isEmpty()) {
                     for (final CastClient.SpeakerInfo sp : speakers) {
@@ -751,6 +763,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                 HearthConfig.formatMinute(cfg.workEndMinute),
                 cfg.workTargetC,
                 cfg.fallbackTargetC,
+                cfg.weekendWorkEnabled,
+                cfg.ecoTargetC,
+                cfg.awayTargetC,
+                cfg.targetC,
                 cfg.learnedHeatRateCPerHr,
                 cfg.earlyStartEnabled,
                 cfg.openWindowEnabled);
@@ -825,6 +841,131 @@ public final class ThermostatService extends Service implements SensorEventListe
         boolean dimWake = inNightHours || Float.isNaN(lastLux) || lastLux <= cfg.nightLuxThreshold;
         hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
         publishUiSnapshot();
+    }
+
+    public void toggleNightHoursEnabled() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.nightHoursEnabled = !cfg.nightHoursEnabled;
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustNightStartMinute(final int deltaMin) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                int base = ((cfg.nightStartMinute + 15) / 30) * 30;
+                cfg.nightStartMinute = Math.floorMod(base + deltaMin, 1440);
+                cfg.nightHoursEnabled = true;
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustNightEndMinute(final int deltaMin) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                int base = (cfg.nightEndMinute % 30 == 0) ? cfg.nightEndMinute : ((cfg.nightEndMinute + 15) / 30) * 30;
+                cfg.nightEndMinute = Math.floorMod(base + deltaMin, 1440);
+                cfg.nightHoursEnabled = true;
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void toggleWeekendWorkEnabled() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.weekendWorkEnabled = !cfg.weekendWorkEnabled;
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustWorkStartMinute(final int deltaMin) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                int base = ((cfg.workStartMinute + 15) / 30) * 30;
+                cfg.workStartMinute = Math.floorMod(base + deltaMin, 1440);
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustWorkEndMinute(final int deltaMin) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                int base = ((cfg.workEndMinute + 15) / 30) * 30;
+                cfg.workEndMinute = Math.floorMod(base + deltaMin, 1440);
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustWorkTargetC(final double deltaC) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                double next = Math.round((cfg.workTargetC + deltaC) * 2.0) / 2.0;
+                cfg.workTargetC = HearthConfig.clampFinite(next, 10.0, 28.0, 21.0);
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void adjustFallbackTargetC(final double deltaC) {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                double next = Math.round((cfg.fallbackTargetC + deltaC) * 2.0) / 2.0;
+                cfg.fallbackTargetC = HearthConfig.clampFinite(next, 10.0, 26.0, 19.0);
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void toggleEarlyStartEnabled() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.earlyStartEnabled = !cfg.earlyStartEnabled;
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void toggleOpenWindowEnabled() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.openWindowEnabled = !cfg.openWindowEnabled;
+                cfg.saveAtomic(cfgFile);
+                safeControlExecute(new Runnable() { @Override public void run() { runControlTickGuarded(); } });
+                publishUiSnapshot();
+            }
+        });
     }
 
     public void cycleNightHoursPreset() {
@@ -918,6 +1059,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                 if (cfg.huePrimaryGroupId.equals(g.groupId)) return g;
             }
             return null; // L8: Don't silently control a different room if configured group vanished
+        }
+        if (cfg.roomName != null && !cfg.roomName.trim().isEmpty()) {
+            for (HueBridgeClient.GroupState g : groups) {
+                if (cfg.roomName.trim().equalsIgnoreCase(g.name)) return g;
+            }
         }
         return groups.get(0);
     }
@@ -1043,13 +1189,21 @@ public final class ThermostatService extends Service implements SensorEventListe
     }
 
     public void setHueColorTemp(final int mirek) {
+        setHueColorTempForGroup(null, mirek);
+    }
+
+    public void setHueColorTempForGroup(final String groupId, final int mirek) {
         final HueBridgeClient hc = hueClient;
         if (hc == null) return;
         safeNetExecute(new Runnable() {
             @Override public void run() {
                 try {
-                    HueBridgeClient.GroupState target = resolvePrimaryHueGroup(hc.getGroupsSnapshot());
-                    if (target != null) hc.setGroupedLight(target.groupId, true, null, mirek);
+                    String gid = groupId;
+                    if (gid == null || gid.isEmpty()) {
+                        HueBridgeClient.GroupState target = resolvePrimaryHueGroup(hc.getGroupsSnapshot());
+                        if (target != null) gid = target.groupId;
+                    }
+                    if (gid != null && !gid.isEmpty()) hc.setGroupedLight(gid, true, null, mirek);
                 } catch (Exception ignored) {}
             }
         });
@@ -1063,6 +1217,64 @@ public final class ThermostatService extends Service implements SensorEventListe
         });
     }
 
+    private void rememberConfiguredCastSpeaker() {
+        if (cfg.castHost == null || cfg.castHost.trim().isEmpty() || !CastClient.isLanIpv4(cfg.castHost)) return;
+        String name = (cfg.castSpeakerName == null || cfg.castSpeakerName.trim().isEmpty())
+                ? cfg.castHost : cfg.castSpeakerName.trim();
+        String sid = (cfg.castStableId == null || cfg.castStableId.trim().isEmpty())
+                ? (cfg.castHost + ":" + cfg.castPort) : cfg.castStableId.trim();
+        CastClient.SpeakerInfo sp = new CastClient.SpeakerInfo(sid, sid, name, "Google Cast", cfg.castHost, cfg.castPort);
+        synchronized (stickyCastSpeakers) {
+            stickyCastSpeakers.put(speakerKey(sp), sp);
+            lastCastSpeakers = new ArrayList<>(stickyCastSpeakers.values());
+        }
+    }
+
+    private void mergeStickyCastSpeakers(List<CastClient.SpeakerInfo> discovered) {
+        synchronized (stickyCastSpeakers) {
+            for (CastClient.SpeakerInfo sp : discovered) {
+                if (sp == null || !CastClient.isLanIpv4(sp.host)) continue;
+                String k = speakerKey(sp);
+                // Replace any older host:port-keyed placeholder for the same host+port
+                stickyCastSpeakers.remove(sp.host + ":" + sp.port);
+                stickyCastSpeakers.put(k, sp);
+            }
+            if (cfg.castHost != null && !cfg.castHost.trim().isEmpty() && CastClient.isLanIpv4(cfg.castHost)) {
+                boolean present = false;
+                for (CastClient.SpeakerInfo sp : stickyCastSpeakers.values()) {
+                    if (sp.host.equals(cfg.castHost) && sp.port == cfg.castPort) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) {
+                    String name = (cfg.castSpeakerName == null || cfg.castSpeakerName.trim().isEmpty())
+                            ? cfg.castHost : cfg.castSpeakerName.trim();
+                    String sid = (cfg.castStableId == null || cfg.castStableId.trim().isEmpty())
+                            ? (cfg.castHost + ":" + cfg.castPort) : cfg.castStableId.trim();
+                    CastClient.SpeakerInfo cfgSp = new CastClient.SpeakerInfo(
+                            sid, sid, name, "Google Cast", cfg.castHost, cfg.castPort);
+                    stickyCastSpeakers.put(speakerKey(cfgSp), cfgSp);
+                }
+            }
+            lastCastSpeakers = new ArrayList<>(stickyCastSpeakers.values());
+        }
+    }
+
+    private static String speakerKey(CastClient.SpeakerInfo sp) {
+        return (sp.stableId != null && !sp.stableId.trim().isEmpty())
+                ? sp.stableId.trim() : (sp.host + ":" + sp.port);
+    }
+
+    public void refreshCastSpeakers() {
+        musicActionStatus = "Scanning LAN for Google Home speakers...";
+        musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 6_000L;
+        if (nsdCoordinator != null) {
+            nsdCoordinator.refreshDiscovery();
+        }
+        publishUiSnapshot();
+    }
+
     public void selectCastSpeaker(final CastClient.SpeakerInfo speaker) {
         if (speaker == null || !CastClient.isLanIpv4(speaker.host)) return;
         opsExec.execute(new Runnable() {
@@ -1071,6 +1283,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 cfg.castPort = speaker.port;
                 cfg.castSpeakerName = speaker.name.length() > 48 ? speaker.name.substring(0, 48) : speaker.name;
                 cfg.castStableId = speaker.stableId == null ? "" : speaker.stableId;
+                rememberConfiguredCastSpeaker();
                 cfg.saveAtomic(cfgFile);
                 reinitCastClient();
                 publishUiSnapshot();
@@ -1088,8 +1301,8 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     /**
      * When nothing is playing on the selected speaker, send "play some music on <speaker>" via
-     * LAN webhook (OpenClaw / HA), MQTT, and/or direct Cast default stream URL, and expose the
-     * play request in /api/state so LAN automations can act on it immediately.
+     * LAN webhook (OpenClaw / HA), MQTT, or direct Cast audio stream URL, and expose the
+     * play request in /api/state. Never claims "Sent" unless a delivery path is actually configured.
      */
     public boolean triggerPlayMusicOnSpeaker(String optionalPreset) {
         String spk = (cfg.castSpeakerName != null && !cfg.castSpeakerName.trim().isEmpty())
@@ -1102,9 +1315,6 @@ public final class ThermostatService extends Service implements SensorEventListe
         lastPlayRequestPrompt = prompt;
         lastPlayRequestSpeaker = spk;
         lastPlayRequestWallSec = System.currentTimeMillis() / 1000L;
-        musicActionStatus = "Sent: " + prompt;
-        musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
-        publishUiSnapshot();
 
         final JSONObject payload = new JSONObject();
         try {
@@ -1125,9 +1335,21 @@ public final class ThermostatService extends Service implements SensorEventListe
         final String webhookTok = cfg.musicWebhookToken;
         if (webhook != null && !webhook.trim().isEmpty() && isAllowedLanWebhookUrl(webhook)) {
             dispatched = true;
+            musicActionStatus = "Sending: " + prompt + "...";
+            musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+            publishUiSnapshot();
             safeNetExecute(new Runnable() {
                 @Override public void run() {
-                    postLanJsonWebhook(webhook.trim(), webhookTok, payload.toString());
+                    int rc = postLanJsonWebhook(webhook.trim(), webhookTok, payload.toString());
+                    if (rc >= 200 && rc < 300) {
+                        musicActionStatus = "Sent to webhook: " + prompt;
+                    } else {
+                        musicActionStatus = (rc > 0)
+                                ? ("Music webhook HTTP " + rc)
+                                : "Music webhook unreachable";
+                    }
+                    musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+                    publishUiSnapshot();
                 }
             });
         }
@@ -1135,6 +1357,11 @@ public final class ThermostatService extends Service implements SensorEventListe
         final MqttLocalClient mc = mqttClient;
         if (mc != null && mc.isConnected()) {
             dispatched = true;
+            if (webhook == null || webhook.trim().isEmpty()) {
+                musicActionStatus = "Sent via MQTT: " + prompt;
+                musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+                publishUiSnapshot();
+            }
             mqttPubExec.execute(new Runnable() {
                 @Override public void run() {
                     try {
@@ -1152,7 +1379,17 @@ public final class ThermostatService extends Service implements SensorEventListe
         final String streamUrl = cfg.castDefaultStreamUrl;
         if (!dispatched && cc != null && cc.canControlReceiver()
                 && streamUrl != null && !streamUrl.trim().isEmpty()) {
+            dispatched = true;
+            musicActionStatus = "Casting stream to " + spk + "...";
+            musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+            publishUiSnapshot();
             cc.submitLaunchAndLoadUrlAsync(streamUrl.trim(), spk + " Music");
+        }
+
+        if (!dispatched) {
+            musicActionStatus = "Cast Idle · Link Music Webhook or Stream URL via OpenClaw";
+            musicActionStatusUntilMonoMs = SystemClock.elapsedRealtime() + 12_000L;
+            publishUiSnapshot();
         }
         return true;
     }
@@ -1169,7 +1406,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         }
     }
 
-    private static void postLanJsonWebhook(String urlStr, String bearerToken, String jsonBody) {
+    private static int postLanJsonWebhook(String urlStr, String bearerToken, String jsonBody) {
         HttpURLConnection conn = null;
         try {
             URL u = new URL(urlStr);
@@ -1188,8 +1425,9 @@ public final class ThermostatService extends Service implements SensorEventListe
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(data);
             }
-            conn.getResponseCode();
+            return conn.getResponseCode();
         } catch (Exception ignored) {
+            return -1;
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -1520,12 +1758,16 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("hue_primary_group_id", cfg.huePrimaryGroupId);
                     JSONArray hgArr = new JSONArray();
                     for (HueBridgeClient.GroupState g : lastHueGroups) {
+                        JSONArray lidArr = new JSONArray();
+                        for (String lid : g.lightIds) lidArr.put(lid);
                         hgArr.put(new JSONObject()
                                 .put("id", g.groupId)
+                                .put("resource_id", g.resourceId)
                                 .put("name", g.name)
                                 .put("is_zone", g.isZone)
                                 .put("on", g.on)
-                                .put("brightness", g.brightness));
+                                .put("brightness", g.brightness)
+                                .put("light_ids", lidArr));
                     }
                     j.put("hue_groups", hgArr);
                     JSONArray hlArr = new JSONArray();
@@ -1543,7 +1785,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                         hsArr.put(new JSONObject()
                                 .put("id", sc.id)
                                 .put("name", sc.name)
-                                .put("active", sc.active));
+                                .put("active", sc.active)
+                                .put("group_rid", sc.groupRid));
                     }
                     j.put("hue_scenes", hsArr);
                     JSONArray bleArr = new JSONArray();
@@ -1572,6 +1815,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                             .put("prompt", lastPlayRequestPrompt)
                             .put("speaker", lastPlayRequestSpeaker)
                             .put("wall_sec", lastPlayRequestWallSec));
+                    j.put("ota_status", otaStatus);
+                    j.put("ota_update_ready", pendingOtaManifest.get() != null);
                 } catch (Exception ignored) {
                 }
                 return j;
@@ -1703,6 +1948,31 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 double dc = patch.optDouble("openWindowDropC", cfg.openWindowDropC);
                                 if (HearthConfig.isFiniteInRange(dc, 0.5, 4.0)) cfg.openWindowDropC = dc;
                             }
+                            if (patch.has("ecoTargetC")) {
+                                double et = patch.optDouble("ecoTargetC", cfg.ecoTargetC);
+                                if (HearthConfig.isFiniteInRange(et, 5.0, 28.0)) cfg.ecoTargetC = Math.round(et * 2.0) / 2.0;
+                            }
+                            if (patch.has("awayTargetC")) {
+                                double at = patch.optDouble("awayTargetC", cfg.awayTargetC);
+                                if (HearthConfig.isFiniteInRange(at, 5.0, 25.0)) cfg.awayTargetC = Math.round(at * 2.0) / 2.0;
+                            }
+                            if (patch.has("tempOffsetC")) {
+                                double off = patch.optDouble("tempOffsetC", cfg.tempOffsetC);
+                                if (HearthConfig.isFiniteInRange(off, -5.0, 5.0)) cfg.tempOffsetC = Math.round(off * 10.0) / 10.0;
+                            }
+                            if (patch.has("otaAutoCheck")) {
+                                cfg.otaAutoCheck = patch.optBoolean("otaAutoCheck", cfg.otaAutoCheck);
+                            }
+                            if (patch.has("otaManifestUrl")) {
+                                String mu = patch.optString("otaManifestUrl", "").trim();
+                                if (!mu.isEmpty() && mu.length() <= 512) {
+                                    try {
+                                        OtaManager.validateOtaUrl(mu);
+                                        cfg.otaManifestUrl = mu;
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            }
                             if (patch.has("musicWebhookUrl")) {
                                 String wu = patch.optString("musicWebhookUrl", "").trim();
                                 if (wu.isEmpty() || (wu.length() <= 256 && isAllowedLanWebhookUrl(wu))) {
@@ -1763,6 +2033,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                                     cfg.castStableId = sid.length() > 64 ? sid.substring(0, 64) : sid;
                                 }
                                 if (hostChanged) castChanged = true;
+                                rememberConfiguredCastSpeaker();
                             }
                             if (patch.has("castPresets")) {
                                 String cp = patch.optString("castPresets", "").trim();
@@ -1904,6 +2175,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                     String preset = cmd.optString("preset", "").trim();
                     return !preset.isEmpty() && preset.length() <= 60 && castPreset(preset);
                 }
+                if ("refresh".equals(action)) {
+                    refreshCastSpeakers();
+                    return true;
+                }
                 return false;
             }
 
@@ -1951,6 +2226,138 @@ public final class ThermostatService extends Service implements SensorEventListe
                     return true;
                 }
                 return false;
+            }
+
+            @Override
+            public JSONObject onOtaCommand(final JSONObject cmd) throws Exception {
+                final String action = cmd.optString("action", "status").trim().toLowerCase(java.util.Locale.US);
+                final String customUrl = cmd.optString("manifest_url", "").trim();
+                JSONObject out = new JSONObject();
+                out.put("current_version", OtaManager.CURRENT_VERSION);
+                out.put("current_version_code", OtaManager.CURRENT_VERSION_CODE);
+
+                if ("status".equals(action)) {
+                    OtaManager.VerifiedManifest ready = pendingOtaManifest.get();
+                    out.put("ok", true);
+                    out.put("ota_status", otaStatus);
+                    out.put("in_flight", otaInFlight.get());
+                    out.put("update_ready", ready != null);
+                    if (ready != null) {
+                        out.put("available_version", ready.version);
+                        out.put("available_version_code", ready.versionCode);
+                        out.put("release_notes", ready.releaseNotes);
+                    }
+                    return out;
+                }
+
+                if ("check".equals(action)) {
+                    if (!otaInFlight.compareAndSet(false, true)) {
+                        throw new IllegalStateException("OTA operation already in flight");
+                    }
+                    try {
+                        OtaManager.VerifiedManifest m = otaManager.checkForUpdateFromUrl(customUrl);
+                        boolean newer = m.versionCode > OtaManager.CURRENT_VERSION_CODE;
+                        if (newer) {
+                            pendingOtaManifest.set(m);
+                            otaStatus = "v" + m.version + " ready · Tap to Install";
+                        } else {
+                            otaStatus = "Up to date (v" + m.version + ")";
+                        }
+                        publishUiSnapshot();
+                        out.put("ok", true);
+                        out.put("update_available", newer);
+                        out.put("available_version", m.version);
+                        out.put("available_version_code", m.versionCode);
+                        out.put("release_notes", m.releaseNotes);
+                        out.put("ota_status", otaStatus);
+                        return out;
+                    } finally {
+                        otaInFlight.set(false);
+                    }
+                }
+
+                if ("install".equals(action)) {
+                    if (!otaInFlight.compareAndSet(false, true)) {
+                        throw new IllegalStateException("OTA operation already in flight");
+                    }
+                    try {
+                        OtaManager.VerifiedManifest target = !customUrl.isEmpty()
+                                ? otaManager.checkForUpdateFromUrl(customUrl)
+                                : pendingOtaManifest.getAndSet(null);
+                        if (target == null) {
+                            target = otaManager.checkForUpdate();
+                        }
+                        if (target.versionCode <= OtaManager.CURRENT_VERSION_CODE) {
+                            otaStatus = "Up to date (v" + target.version + ")";
+                            otaInFlight.set(false);
+                            publishUiSnapshot();
+                            out.put("ok", true);
+                            out.put("status", "already_up_to_date");
+                            out.put("available_version", target.version);
+                            out.put("available_version_code", target.versionCode);
+                            return out;
+                        }
+                        otaStatus = "Downloading & verifying v" + target.version + "...";
+                        publishUiSnapshot();
+                        final OtaManager.VerifiedManifest verifiedTarget = target;
+                        boolean queued = safeNetExecute(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    File apk = otaManager.downloadAndVerifyArtifact(verifiedTarget);
+                                    otaStatus = "Verified v" + verifiedTarget.version + " · Entering safe OFF...";
+                                    publishUiSnapshot();
+                                    Boolean safeOffOk = controlExec.submit(new Callable<Boolean>() {
+                                        @Override
+                                        public Boolean call() {
+                                            if (!cfg.polarityKnown) return false;
+                                            otaPendingUntilMonoMs = SystemClock.elapsedRealtime() + OTA_SAFE_OFF_WINDOW_MS;
+                                            maintenanceSafeOff = true;
+                                            HardwareHal.RelayResult rr = hal.setRelay0Atomic(cfg.relayInverted);
+                                            if (rr.confirmedPhysical != null) {
+                                                boolean confirmedLogical = cfg.relayInverted ? !rr.confirmedPhysical : rr.confirmedPhysical;
+                                                thermostat.confirmRelayState(confirmedLogical, monotonicSec());
+                                            }
+                                            if (!rr.writeOk) {
+                                                maintenanceSafeOff = false;
+                                                otaPendingUntilMonoMs = 0L;
+                                            }
+                                            return rr.writeOk;
+                                        }
+                                    }).get(5, TimeUnit.SECONDS);
+                                    if (!Boolean.TRUE.equals(safeOffOk)) {
+                                        throw new IllegalStateException("Safe-OFF confirmation failed before OTA install");
+                                    }
+                                    wakeFromSleep();
+                                    stagePackageInstallerSession(apk);
+                                    otaStatus = "Confirm v" + verifiedTarget.version + " install prompt";
+                                } catch (Exception e) {
+                                    maintenanceSafeOff = false;
+                                    otaPendingUntilMonoMs = 0L;
+                                    activeOtaSessionId = -1;
+                                    otaStatus = "OTA err: " + e.getMessage();
+                                    otaInFlight.set(false);
+                                }
+                                publishUiSnapshot();
+                            }
+                        });
+                        if (!queued) {
+                            otaInFlight.set(false);
+                            throw new IllegalStateException("Network executor busy — retry shortly");
+                        }
+                        out.put("ok", true);
+                        out.put("status", "staging_signed_update");
+                        out.put("target_version", target.version);
+                        out.put("target_version_code", target.versionCode);
+                        out.put("requires_screen_confirm", true);
+                        return out;
+                    } catch (Exception e) {
+                        otaInFlight.set(false);
+                        throw e;
+                    }
+                }
+
+                throw new IllegalArgumentException("Unsupported OTA action: " + action);
             }
         };
     }

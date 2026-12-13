@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hearth-os"
-version = "0.5.4"
+version = "0.5.5"
 description = "Open-source local-first firmware, MT6580 kernel patcher, 720x720 Android launcher, Philips Hue v2 & Google Cast v2 controller, and signed OTA stack for Shelly Wall Display Gen 1 (X1)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

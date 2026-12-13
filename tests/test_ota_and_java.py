@@ -126,8 +126,8 @@ def test_ota_signing_rejects_tampering_and_lan_server(tmp_path: Path):
     t.start()
     try:
         env = build_signed_manifest(
-            version="0.5.4",
-            version_code=504,
+            version="0.5.5",
+            version_code=505,
             apk_path=fake_apk,
             apk_url=f"http://127.0.0.1:{port}/{fake_apk.name}",
             private_key_hex=kp.private_hex,
@@ -140,7 +140,7 @@ def test_ota_signing_rejects_tampering_and_lan_server(tmp_path: Path):
         # Allowlisted manifest succeeds; non-allowlisted secret.key & symlinked evil.apk MUST return 403!
         fetched = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/manifest.json").read().decode())
         payload = verify_manifest_envelope(fetched, kp.public_hex)
-        assert payload["version"] == "0.5.4" and payload["version_code"] == 504
+        assert payload["version"] == "0.5.5" and payload["version_code"] == 505
         for bad in ("secret.key", "evil.apk"):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/{bad}")
@@ -148,7 +148,7 @@ def test_ota_signing_rejects_tampering_and_lan_server(tmp_path: Path):
             except urllib.error.HTTPError as he:
                 assert he.code == 403
 
-        tampered = dict(fetched, payload=fetched["payload"].replace("0.5.4", "9.9.9"))
+        tampered = dict(fetched, payload=fetched["payload"].replace("0.5.5", "9.9.9"))
         try:
             verify_manifest_envelope(tampered, kp.public_hex)
             assert False, "Tampered manifest should have failed verification"
@@ -165,8 +165,8 @@ def test_android_java_classes_cross_language_and_live_protocols(tmp_path: Path):
     fake_apk = tmp_path / "hearth.apk"
     fake_apk.write_bytes(b"hearth-apk-bytes")
     env = build_signed_manifest(
-        version="0.5.4",
-        version_code=504,
+        version="0.5.5",
+        version_code=505,
         apk_path=fake_apk,
         apk_url="http://127.0.0.1/hearth.apk",
         private_key_hex=kp.private_hex,
@@ -319,6 +319,11 @@ public class JSONArray {
     }
     public int length() { return list.size(); }
     public JSONObject getJSONObject(int idx) { return (JSONObject) list.get(idx); }
+    public JSONObject optJSONObject(int idx) {
+        if (idx < 0 || idx >= list.size()) return null;
+        Object v = list.get(idx);
+        return (v instanceof JSONObject) ? (JSONObject) v : null;
+    }
     public JSONArray put(Object o) { list.add(o); return this; }
     public String toString() {
         StringBuilder sb = new StringBuilder("[");

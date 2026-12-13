@@ -157,6 +157,11 @@ public final class SharedNsdCoordinator {
         multicastLock = null;
     }
 
+    public synchronized void refreshDiscovery() {
+        if (!running) return;
+        restartDiscoverySessions();
+    }
+
     private synchronized void restartDiscoverySessions() {
         if (!running) return;
         stopDiscoverySessions();
@@ -237,19 +242,9 @@ public final class SharedNsdCoordinator {
     }
 
     private synchronized void removeLostCastService(String serviceName) {
-        String keyToRemove = null;
-        for (Map.Entry<String, CastClient.SpeakerInfo> e : castSpeakers.entrySet()) {
-            if (e.getKey().equals(serviceName) || e.getValue().serviceKey.equals(serviceName)) {
-                keyToRemove = e.getKey();
-                break;
-            }
-        }
-        if (keyToRemove != null) {
-            castSpeakers.remove(keyToRemove);
-            if (activeListener != null) {
-                activeListener.onCastSpeakersUpdated(new ArrayList<>(castSpeakers.values()));
-            }
-        }
+        // Android 7 mdnsd frequently emits transient onServiceLost events during Wi-Fi DTIM/roaming.
+        // Keep previously discovered Cast speakers cached for the session so cycling speakers never
+        // drops a reachable Google Home (e.g. Office speaker); IP/port refreshes on next resolve.
     }
 
     private synchronized void enqueueResolve(PendingResolve item) {

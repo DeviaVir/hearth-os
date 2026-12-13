@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 504);
-        check("0.5.4".equals(vm.version) && vm.versionCode == 504, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 505);
+        check("0.5.5".equals(vm.version) && vm.versionCode == 505, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 505); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 506); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.4", "9.9.9"), pubKeyHex, 504); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.5", "9.9.9"), pubKeyHex, 505); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -387,6 +387,24 @@ public final class HearthJavaTests {
         check(pairedKey != null && pairedKey.length() == 40, "Hue pair failed");
         hue.refreshResources(null);
         check(hue.getLightsSnapshot().size() == 4 && hue.getGroupsSnapshot().size() >= 2, "Hue resources mismatch");
+        // v0.5.5: Verify BOTH direct light children (Bedroom) AND real Hue CLIP v2 device-owner children (Living Room)!
+        HueBridgeClient.GroupState bedGrp = null, livGrp = null;
+        for (HueBridgeClient.GroupState g : hue.getGroupsSnapshot()) {
+            if ("Bedroom".equals(g.name)) bedGrp = g;
+            if ("Living Room".equals(g.name)) livGrp = g;
+        }
+        check(bedGrp != null && bedGrp.hasChildrenMetadata && bedGrp.lightIds.size() == 2
+                && bedGrp.lightIds.contains("light-bed-left") && !bedGrp.lightIds.contains("light-ceiling"),
+                "Bedroom room light filtering mismatch: " + (bedGrp == null ? "null" : bedGrp.lightIds));
+        check(livGrp != null && livGrp.hasChildrenMetadata && livGrp.lightIds.size() == 2
+                && livGrp.lightIds.contains("light-ceiling") && livGrp.lightIds.contains("light-floor")
+                && !livGrp.lightIds.contains("light-bed-left"),
+                "Living Room CLIP v2 device-owner light filtering mismatch: " + (livGrp == null ? "null" : livGrp.lightIds));
+        int livScenes = 0;
+        for (HueBridgeClient.SceneState sc : hue.getScenesSnapshot()) {
+            if (livGrp.resourceId.equals(sc.groupRid)) livScenes++;
+        }
+        check(livScenes == 1, "Living Room scene filtering must match exactly 1 scene, got " + livScenes);
 
         final CountDownLatch sseLatch = new CountDownLatch(1);
         hue.startEventStream(new HueBridgeClient.Listener() {
@@ -421,6 +439,11 @@ public final class HearthJavaTests {
             public boolean onExternalTemp(double t) { return true; }
             public boolean onMediaCommand(JSONObject cmd) { return "play_pause".equals(cmd.optString("action", "")); }
             public boolean onHueCommand(JSONObject cmd) { return "group".equals(cmd.optString("action", "")); }
+            public JSONObject onOtaCommand(JSONObject cmd) throws Exception {
+                String a = cmd.optString("action", "status");
+                return new JSONObject().put("ok", true).put("action", a)
+                        .put("current_version", OtaManager.CURRENT_VERSION);
+            }
         });
         api.start();
         try {
@@ -449,6 +472,11 @@ public final class HearthJavaTests {
             check(httpPostCode(base + "/api/config", "{\"roomName\":\"Küche\"}", "Bearer " + cfg.apiToken, "application/json; charset=utf-8", null) == 200,
                     "Authenticated UTF-8 Küche POST must return 200");
             check("Küche".equals(cfg.roomName), "UTF-8 roomName mismatch: " + cfg.roomName);
+            // Remote Signed OTA API requires Bearer auth and handles check/status
+            check(httpPostCode(base + "/api/ota", "{\"action\":\"check\"}", null, "application/json", null) == 401,
+                    "Unauthenticated POST /api/ota must return 401");
+            check(httpPostCode(base + "/api/ota", "{\"action\":\"check\"}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated POST /api/ota must return 200");
             // Media endpoint requires Bearer auth and returns 409 when unavailable
             check(httpPostCode(base + "/api/media", "{\"action\":\"play_pause\"}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
                     "Authenticated /api/media play_pause must return 200");
