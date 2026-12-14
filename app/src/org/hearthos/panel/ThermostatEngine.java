@@ -115,6 +115,14 @@ public final class ThermostatEngine {
     private long heatLearnStartMonoSec = 0L;
     private String heatLearnSensor = "";
     private boolean heatLearnRecordedThisCycle = false;
+    private boolean heatLagRecordedThisCycle = false;
+    private Double coolLearnStartTempC = null;
+    private long coolLearnStartMonoSec = 0L;
+    private String coolLearnSensor = "";
+    private volatile double recentCoolRateCPerHr = Double.NaN;
+    private volatile Double outdoorTempC = null;
+    private volatile long outdoorTempMonoSec = -999999L;
+    private static final long OUTDOOR_TEMP_TTL_SEC = 10800L; // 3 hours
     private long maxRuntimeCooldownUntilMonoSec = 0L;
     private long windowPauseUntilMonoSec = 0L;
     private long boostUntilMonoSec = 0L;
@@ -194,6 +202,48 @@ public final class ThermostatEngine {
         if (source != null && source.equals(lastActiveSensor)) {
             recentHistory.clear();
         }
+    }
+
+    /** Optional local outdoor temperature feed (e.g. from Home Assistant / OpenClaw) for cold-day early-start compensation. */
+    public synchronized boolean updateOutdoorTemp(double tempC, long nowMonoSec) {
+        if (!HearthConfig.isFiniteInRange(tempC, -50.0, 60.0)) return false;
+        this.outdoorTempC = Math.round(tempC * 10.0) / 10.0;
+        this.outdoorTempMonoSec = nowMonoSec;
+        return true;
+    }
+
+    public synchronized Double getFreshOutdoorTempC(long nowMonoSec) {
+        if (outdoorTempC == null) return null;
+        long age = nowMonoSec - outdoorTempMonoSec;
+        return (age >= -5L && age <= OUTDOOR_TEMP_TTL_SEC) ? outdoorTempC : null;
+    }
+
+    public synchronized double getRecentCoolRateCPerHr() {
+        return recentCoolRateCPerHr;
+    }
+
+    /** Effective warming rate (°C/hr) adjusted for overnight heat-loss spikes (cold snaps) & optional outdoor temp. */
+    public synchronized double computeEffectiveHeatRateCPerHr(long nowMonoSec) {
+        double rate = Math.max(0.25, Math.min(3.0, cfg.learnedHeatRateCPerHr));
+        if (!Double.isNaN(recentCoolRateCPerHr)) {
+            double baseCool = Math.max(0.02, Math.min(0.60, cfg.learnedBaseCoolRateCPerHr));
+            double extraLoss = Math.max(0.0, recentCoolRateCPerHr - baseCool);
+            rate -= Math.min(0.35, extraLoss);
+        }
+        Double outT = getFreshOutdoorTempC(nowMonoSec);
+        if (outT != null && outT < 8.0) {
+            double factor = 1.0 - Math.min(0.35, (8.0 - outT) * 0.02);
+            rate *= factor;
+        }
+        return Math.round(Math.max(0.20, Math.min(3.0, rate)) * 100.0) / 100.0;
+    }
+
+    public synchronized double computeEarlyStartLeadMin(double riseNeededC, long nowMonoSec) {
+        int maxLead = Math.max(15, Math.min(240, cfg.earlyStartMaxLeadMin));
+        if (riseNeededC <= 0.0) return 0.0;
+        double effRate = computeEffectiveHeatRateCPerHr(nowMonoSec);
+        double lagMin = Math.max(5.0, Math.min(45.0, cfg.learnedLagMin));
+        return Math.min(maxLead, Math.max(10.0, lagMin + (riseNeededC / effRate) * 60.0));
     }
 
     /** Pass-5 H3: Restore pre-existing physical relay state at service startup WITHOUT resetting runtime watchdog! */
@@ -508,11 +558,10 @@ public final class ThermostatEngine {
             double minsToNext = sched[1];
             double nextTarget = sched[2];
             int maxLead = Math.max(15, Math.min(240, cfg.earlyStartMaxLeadMin));
-            double heatRate = Math.max(0.25, Math.min(3.0, cfg.learnedHeatRateCPerHr));
             if (cfg.earlyStartEnabled && "heat".equals(cfg.mode)
                     && nextTarget > activeTarget && minsToNext > 0 && minsToNext <= maxLead) {
                 double riseNeeded = Math.max(0.0, nextTarget - cur);
-                double leadMin = Math.min(maxLead, Math.max(10.0, (riseNeeded / heatRate) * 60.0));
+                double leadMin = computeEarlyStartLeadMin(riseNeeded, nowMonoSec);
                 if (earlyStartLatched || minsToNext <= leadMin) {
                     earlyStartLatched = true;
                     activeTarget = nextTarget;
@@ -525,17 +574,29 @@ public final class ThermostatEngine {
             earlyStartLatched = false;
         }
 
-        // 6b. Online room heat-rate learning (adapts early-start lead time to actual hydronic/radiator speed!)
+        // 6b. Online room heat-rate, slab dead-time lag, and overnight passive cooling-rate learning
         if ("heat".equals(cfg.mode) && confirmedRelayOn && !disagreement) {
+            coolLearnStartTempC = null;
             if (heatLearnStartTempC == null || !src.equals(heatLearnSensor)) {
                 heatLearnStartTempC = cur;
                 heatLearnStartMonoSec = nowMonoSec;
                 heatLearnSensor = src;
                 heatLearnRecordedThisCycle = false;
-            } else if (!heatLearnRecordedThisCycle) {
+                heatLagRecordedThisCycle = false;
+            } else {
                 long elapsedSec = nowMonoSec - heatLearnStartMonoSec;
                 double deltaT = cur - heatLearnStartTempC;
-                if (elapsedSec >= 1200L && deltaT >= 0.4) {
+                // Measure initial hydronic slab lag until air temperature rises +0.1 C
+                if (!heatLagRecordedThisCycle && elapsedSec >= 180L && elapsedSec <= 3600L && deltaT >= 0.1) {
+                    double obsLagMin = Math.max(5.0, Math.min(45.0, elapsedSec / 60.0));
+                    cfg.learnedLagMin = Math.round((0.75 * cfg.learnedLagMin + 0.25 * obsLagMin) * 10.0) / 10.0;
+                    heatLagRecordedThisCycle = true;
+                    overtempPersistGen++;
+                }
+                // Learn heat rate on normal cycles (>=20m, +0.3C) OR slow cold-day cycles (>=45m, +0.15C)
+                boolean normalSample = elapsedSec >= 1200L && deltaT >= 0.3;
+                boolean slowColdSample = elapsedSec >= 2700L && deltaT >= 0.15;
+                if (!heatLearnRecordedThisCycle && (normalSample || slowColdSample)) {
                     double obsRate = Math.max(0.25, Math.min(3.0, deltaT / (elapsedSec / 3600.0)));
                     double updated = Math.round((0.75 * cfg.learnedHeatRateCPerHr + 0.25 * obsRate) * 100.0) / 100.0;
                     cfg.learnedHeatRateCPerHr = Math.max(0.25, Math.min(3.0, updated));
@@ -546,6 +607,31 @@ public final class ThermostatEngine {
         } else {
             heatLearnStartTempC = null;
             heatLearnRecordedThisCycle = false;
+            heatLagRecordedThisCycle = false;
+            // Measure passive overnight cooling rate while relay is OFF (>=45m, ignoring open-window drops)
+            if ("heat".equals(cfg.mode) && !confirmedRelayOn && !disagreement && nowMonoSec >= windowPauseUntilMonoSec) {
+                if (coolLearnStartTempC == null || !src.equals(coolLearnSensor)) {
+                    coolLearnStartTempC = cur;
+                    coolLearnStartMonoSec = nowMonoSec;
+                    coolLearnSensor = src;
+                } else {
+                    long elapsedSec = nowMonoSec - coolLearnStartMonoSec;
+                    if (elapsedSec >= 2700L) {
+                        double dropC = coolLearnStartTempC - cur;
+                        double obsCool = dropC / (elapsedSec / 3600.0);
+                        if (obsCool >= 0.0 && obsCool <= 0.80) {
+                            recentCoolRateCPerHr = Math.round(obsCool * 100.0) / 100.0;
+                            double baseUpdated = 0.90 * cfg.learnedBaseCoolRateCPerHr + 0.10 * obsCool;
+                            cfg.learnedBaseCoolRateCPerHr = Math.round(Math.max(0.02, Math.min(0.60, baseUpdated)) * 100.0) / 100.0;
+                            overtempPersistGen++;
+                        }
+                        coolLearnStartTempC = cur;
+                        coolLearnStartMonoSec = nowMonoSec;
+                    }
+                }
+            } else {
+                coolLearnStartTempC = null;
+            }
         }
 
         // 7. Open-window detection (heat mode only; 10-min sliding window, capped history size H4)

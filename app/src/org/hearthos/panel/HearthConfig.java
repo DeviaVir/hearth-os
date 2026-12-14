@@ -46,6 +46,8 @@ public final class HearthConfig {
     public volatile int workEndMinute = 18 * 60;       // 18:00
     public volatile boolean weekendWorkEnabled = false;
     public volatile double learnedHeatRateCPerHr = 0.60; // Conservative hydronic underfloor starting rate
+    public volatile double learnedLagMin = 15.0;         // Learned thermal dead-time lag before air rises
+    public volatile double learnedBaseCoolRateCPerHr = 0.08; // Baseline overnight passive cooling rate
     public volatile int earlyStartMaxLeadMin = 180;      // Up to 3h early-start lead for underfloor heating
     public volatile double openWindowDropC = 1.2;        // Sharp drop threshold within 10 min
     public volatile double ecoTargetC = 18.5;
@@ -360,6 +362,8 @@ public final class HearthConfig {
                 cfg.workEndMinute = Math.max(0, Math.min(1439, j.optInt("workEndMinute", 18 * 60)));
                 cfg.weekendWorkEnabled = j.optBoolean("weekendWorkEnabled", false);
                 cfg.learnedHeatRateCPerHr = clampFinite(j.optDouble("learnedHeatRateCPerHr", 0.60), 0.25, 3.0, 0.60);
+                cfg.learnedLagMin = clampFinite(j.optDouble("learnedLagMin", 15.0), 5.0, 45.0, 15.0);
+                cfg.learnedBaseCoolRateCPerHr = clampFinite(j.optDouble("learnedBaseCoolRateCPerHr", 0.08), 0.02, 0.60, 0.08);
                 cfg.earlyStartMaxLeadMin = Math.max(15, Math.min(240, j.optInt("earlyStartMaxLeadMin", 180)));
                 cfg.openWindowDropC = clampFinite(j.optDouble("openWindowDropC", 1.2), 0.5, 4.0, 1.2);
                 cfg.ecoTargetC = clampFinite(j.optDouble("ecoTargetC", 18.5), 5.0, 28.0, 18.5);
@@ -472,6 +476,8 @@ public final class HearthConfig {
             j.put("workEnd", formatMinute(workEndMinute));
             j.put("weekendWorkEnabled", weekendWorkEnabled);
             j.put("learnedHeatRateCPerHr", learnedHeatRateCPerHr);
+            j.put("learnedLagMin", learnedLagMin);
+            j.put("learnedBaseCoolRateCPerHr", learnedBaseCoolRateCPerHr);
             j.put("earlyStartMaxLeadMin", earlyStartMaxLeadMin);
             j.put("openWindowDropC", openWindowDropC);
             j.put("ecoTargetC", ecoTargetC);

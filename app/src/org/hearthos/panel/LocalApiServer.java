@@ -47,6 +47,7 @@ public final class LocalApiServer {
         String onPairHue(String bridgeIp) throws Exception;
         boolean onApplyThermostatPatch(JSONObject patch);
         boolean onExternalTemp(double tempC);
+        boolean onOutdoorTemp(double tempC);
         boolean onMediaCommand(JSONObject cmd);
         boolean onHueCommand(JSONObject cmd);
         JSONObject onOtaCommand(JSONObject cmd) throws Exception;
@@ -298,8 +299,23 @@ public final class LocalApiServer {
                     resp = handler.getStateJson();
                 } else if ("/api/sensor/external".equals(path)) {
                     JSONObject j = new JSONObject(body);
-                    if (!handler.onExternalTemp(j.getDouble("temp_c"))) {
-                        writeHttp(s.getOutputStream(), 400, "application/json", "{\"error\":\"invalid_temperature\"}");
+                    boolean any = false;
+                    if (j.has("temp_c")) {
+                        if (!handler.onExternalTemp(j.getDouble("temp_c"))) {
+                            writeHttp(s.getOutputStream(), 400, "application/json", "{\"error\":\"invalid_temperature\"}");
+                            return;
+                        }
+                        any = true;
+                    }
+                    if (j.has("outdoor_temp_c")) {
+                        if (!handler.onOutdoorTemp(j.getDouble("outdoor_temp_c"))) {
+                            writeHttp(s.getOutputStream(), 400, "application/json", "{\"error\":\"invalid_outdoor_temperature\"}");
+                            return;
+                        }
+                        any = true;
+                    }
+                    if (!any) {
+                        writeHttp(s.getOutputStream(), 400, "application/json", "{\"error\":\"missing_temperature\"}");
                         return;
                     }
                     resp = handler.getStateJson();

@@ -1658,6 +1658,16 @@ public final class ThermostatService extends Service implements SensorEventListe
                                         }
                                     }
                                 });
+                            } else if (topic.equals(prefix + "/external/outdoor_temp")) {
+                                final double ot = Double.parseDouble(payload.trim());
+                                safeControlExecute(new Runnable() {
+                                    @Override public void run() {
+                                        if (mqttGen.get() != myGen) return;
+                                        if (thermostat.updateOutdoorTemp(ot, monotonicSec())) {
+                                            runControlTickGuarded();
+                                        }
+                                    }
+                                });
                             }
                         } catch (Exception ignored) {
                         }
@@ -1742,6 +1752,14 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("fallback_target_c", cfg.fallbackTargetC);
                     j.put("weekend_work_enabled", cfg.weekendWorkEnabled);
                     j.put("learned_heat_rate_c_per_hr", cfg.learnedHeatRateCPerHr);
+                    j.put("learned_lag_min", cfg.learnedLagMin);
+                    j.put("learned_base_cool_rate_c_per_hr", cfg.learnedBaseCoolRateCPerHr);
+                    double rc = thermostat.getRecentCoolRateCPerHr();
+                    j.put("recent_cool_rate_c_per_hr", Double.isNaN(rc) ? JSONObject.NULL : rc);
+                    long nowM = monotonicSec();
+                    Double outT = thermostat.getFreshOutdoorTempC(nowM);
+                    j.put("outdoor_temp_c", outT == null ? JSONObject.NULL : outT);
+                    j.put("effective_heat_rate_c_per_hr", thermostat.computeEffectiveHeatRateCPerHr(nowM));
                     j.put("early_start_enabled", cfg.earlyStartEnabled);
                     j.put("early_start_active", d.earlyStartActive);
                     j.put("open_window_enabled", cfg.openWindowEnabled);
@@ -2149,6 +2167,22 @@ public final class ThermostatService extends Service implements SensorEventListe
                         @Override public Boolean call() {
                             boolean ok = thermostat.updateSensor(
                                     ThermostatEngine.SRC_HTTP, tempC, obsMono, monotonicSec(), ThermostatEngine.SRC_HTTP);
+                            if (ok) runControlTickGuarded();
+                            return ok;
+                        }
+                    }).get(2, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean onOutdoorTemp(final double tempC) {
+                if (!HearthConfig.isFiniteInRange(tempC, -50.0, 60.0)) return false;
+                try {
+                    return Boolean.TRUE.equals(controlExec.submit(new Callable<Boolean>() {
+                        @Override public Boolean call() {
+                            boolean ok = thermostat.updateOutdoorTemp(tempC, monotonicSec());
                             if (ok) runControlTickGuarded();
                             return ok;
                         }

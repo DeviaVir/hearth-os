@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 600);
-        check("0.6.0".equals(vm.version) && vm.versionCode == 600, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 601);
+        check("0.6.1".equals(vm.version) && vm.versionCode == 601, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 601); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 602); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.0", "9.9.9"), pubKeyHex, 600); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.1", "9.9.9"), pubKeyHex, 601); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -399,6 +399,24 @@ public final class HearthJavaTests {
         ThermostatEngine.Decision dWin = schedTe.evaluate(2305L, Calendar.MONDAY, 8 * 60 + 5);
         check(dWin.openWindowPaused, "Sharp 1.5C drop must trigger open-window pause!");
 
+        // v0.6.1: Cold-snap passive cooling compensation & optional outdoor temp derating
+        HearthConfig coldCfg = new HearthConfig();
+        ThermostatEngine coldTe = new ThermostatEngine(coldCfg);
+        double mildLead = coldTe.computeEarlyStartLeadMin(0.8, 5000L);
+        // Simulate 1 hour of fast passive overnight cooling (0.30 C/hr vs 0.08 C/hr baseline -> cold snap!)
+        coldTe.confirmRelayState(false, 100L);
+        coldTe.updateSensor(ThermostatEngine.SRC_BLE, 19.6, 100L);
+        coldTe.evaluate(100L, Calendar.MONDAY, 2 * 60);
+        coldTe.updateSensor(ThermostatEngine.SRC_BLE, 19.3, 3700L);
+        coldTe.evaluate(3700L, Calendar.MONDAY, 3 * 60);
+        double coldSnapLead = coldTe.computeEarlyStartLeadMin(0.8, 5000L);
+        check(coldSnapLead > mildLead + 15.0,
+                "Cold-snap faster passive cooling must extend early-start lead: mild=" + mildLead + " cold=" + coldSnapLead);
+        coldTe.updateOutdoorTemp(-5.0, 5000L);
+        double freezingLead = coldTe.computeEarlyStartLeadMin(0.8, 5000L);
+        check(freezingLead > coldSnapLead + 10.0,
+                "Freezing outdoor temp (-5C) must further extend early-start lead: cold=" + coldSnapLead + " freeze=" + freezingLead);
+
         // 7. LIVE HueBridgeClient <-> Python MockHueBridge + LIVE SSE push update!
         HueBridgeClient hue = new HueBridgeClient(hueBaseUrl, "");
         String pairedKey = hue.pairWithBridge();
@@ -455,6 +473,7 @@ public final class HearthJavaTests {
             public String onPairHue(String ip) { return "demo"; }
             public boolean onApplyThermostatPatch(JSONObject p) { return !p.has("mode") || "heat".equals(p.optString("mode")); }
             public boolean onExternalTemp(double t) { return true; }
+            public boolean onOutdoorTemp(double t) { return true; }
             public boolean onMediaCommand(JSONObject cmd) { return "play_pause".equals(cmd.optString("action", "")); }
             public boolean onHueCommand(JSONObject cmd) { return "group".equals(cmd.optString("action", "")); }
             public JSONObject onOtaCommand(JSONObject cmd) throws Exception {

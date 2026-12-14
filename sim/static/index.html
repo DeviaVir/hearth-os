@@ -152,7 +152,7 @@
               <div class="dial-center">
                 <div id="cur-temp" class="temp-big">20.5°</div>
                 <div id="temp-meta" class="temp-status">AT TARGET · 21.0°</div>
-                <div id="temp-rh" class="temp-rh">46% RH</div>
+                <div id="temp-rh" class="temp-rh" style="color:#5cd6a8;">46% Humidity</div>
               </div>
             </div>
             <button class="circle-btn" onclick="deltaTarget(+0.5)">+</button>
@@ -208,7 +208,7 @@
             <div class="light-card">
               <div class="light-body">
                 <div class="tile-title">Signed OTA</div>
-                <div id="ota-sub" class="tile-sub">v0.6.0 · Ed25519 verified</div>
+                <div id="ota-sub" class="tile-sub">v0.6.1 · Ed25519 verified</div>
               </div>
             </div>
             <div class="light-card">
@@ -337,7 +337,10 @@ function render(st) {
   document.getElementById('temp-meta').textContent = heating
     ? `HEATING TO ${th.active_target_c.toFixed(1)}°`
     : `AT TARGET · ${th.active_target_c.toFixed(1)}°`;
-  document.getElementById('temp-rh').textContent = `${hal.ambient_humidity_pct}% RH`;
+  const humEl = document.getElementById('temp-rh');
+  const h = hal.ambient_humidity_pct;
+  humEl.textContent = `${Math.round(h)}% Humidity`;
+  humEl.style.color = (h >= 40 && h <= 60) ? '#5cd6a8' : ((h >= 30 && h < 70) ? '#ffa640' : '#ff6b66');
   document.getElementById('dial-arc').setAttribute('stroke', heating ? '#ff9a2e' : '#9fb4ce');
   const scr = document.getElementById('screen');
   scr.classList.toggle('ambient-heat', heating);

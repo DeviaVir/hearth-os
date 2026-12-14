@@ -631,12 +631,14 @@ public final class PanelView extends View {
             c.drawText(idleTxt, DIAL_CX, 348f, pText);
         }
 
-        // Humidity readout below status
-        pText.setFakeBoldText(false);
-        pText.setTextSize(21f);
-        pText.setColor(COL_TEXT_SUB);
-        String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, "%.0f%% RH", snap.humidityPct);
-        c.drawText(rh, DIAL_CX, 384f, pText);
+        // Humidity readout below status (green 40-60%, orange 30-39%/61-69%, red <30% or >=70%)
+        if (!Double.isNaN(snap.humidityPct)) {
+            pText.setFakeBoldText(false);
+            pText.setTextSize(20f);
+            pText.setColor(humidityColor(snap.humidityPct));
+            String humStr = String.format(Locale.US, "%.0f%% Humidity", snap.humidityPct);
+            c.drawText(humStr, DIAL_CX, 384f, pText);
+        }
 
         // 4. Floating Translucent Circular [-] and [+] Buttons
         drawFloatingCircleButton(c, 102f, DIAL_CY, 44f, "−", "climate_minus".equals(downTarget));
@@ -927,7 +929,7 @@ public final class PanelView extends View {
             // Sensors: Active Sensor + Internal Diagnostics + Shelly BLU H&T Binding
             ThermostatEngine.Decision dec = snap.decision;
             String curT = dec.currentTempC != null ? String.format(Locale.US, "%.1f °C", dec.currentTempC) : "No reading";
-            String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% RH", snap.humidityPct);
+            String rh = Double.isNaN(snap.humidityPct) ? "" : String.format(Locale.US, " · %.0f%% Humidity", snap.humidityPct);
             String shtSub = Double.isNaN(snap.sht3xCompC) ? ""
                     : String.format(Locale.US, " · SHT %.1f° · CPU %s", snap.sht3xCompC,
                     Double.isNaN(snap.cpuTempC) ? "--" : String.format(Locale.US, "%.0f°", snap.cpuTempC));
@@ -943,7 +945,7 @@ public final class PanelView extends View {
                 boolean confirming = s.mac.equalsIgnoreCase(pendingBindMac) && nowMs < bindConfirmUntilMonoMs;
                 String title = (bound ? "BOUND · " : "") + "Shelly BLU H&T (" + s.mac + ")";
                 String detail = confirming ? "Tap again to confirm binding"
-                        : String.format(Locale.US, "%.1f °C · %.0f%% RH · Bat %d%% · %d dBm",
+                        : String.format(Locale.US, "%.1f °C · %.0f%% Humidity · Bat %d%% · %d dBm",
                         s.temperatureC, s.humidityPct, s.batteryPct, s.rssi);
                 drawGlassRow(c, setRows[1], title, detail,
                         confirming ? COL_AMBER : (bound ? COL_HEALTHY : COL_TEXT_SUB),
@@ -964,7 +966,7 @@ public final class PanelView extends View {
                 boolean confirming = s.mac.equalsIgnoreCase(pendingBindMac) && nowMs < bindConfirmUntilMonoMs;
                 drawGlassRow(c, setRows[2], "Shelly BLU H&T (" + s.mac + ")",
                         confirming ? "Tap again to confirm binding"
-                                : String.format(Locale.US, "%.1f °C · %.0f%% RH · Bat %d%%",
+                                : String.format(Locale.US, "%.1f °C · %.0f%% Humidity · Bat %d%%",
                                 s.temperatureC, s.humidityPct, s.batteryPct),
                         confirming ? COL_AMBER : COL_TEXT_SUB, "ble_row_1".equals(downTarget) || confirming);
             } else {
@@ -1550,6 +1552,12 @@ public final class PanelView extends View {
     }
 
     // ---- Helpers & Minimal Crisp Vector Icons ----
+
+    private static int humidityColor(double humPct) {
+        if (humPct >= 40.0 && humPct <= 60.0) return COL_HEALTHY;
+        if (humPct >= 30.0 && humPct < 70.0) return COL_AMBER;
+        return COL_FAULT;
+    }
 
     private int findPresetIndex(String preset) {
         for (int i = 0; i < presetNames.length; i++) {
