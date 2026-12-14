@@ -71,6 +71,7 @@ public final class PanelView extends View {
         void onCastToggleMute();
         void onCastPreset(String presetName);
         void onOtaButtonTap();
+        void onToggleAutoOta();
         void onRotateApiToken();
         void onOpenWifiSettings();
         void onUserInteraction();
@@ -148,7 +149,7 @@ public final class PanelView extends View {
             Collections.<CastClient.SpeakerInfo>emptyList(),
             "Chill Mix,Focus,Morning", "",
             true, "23:00", "07:09", false,
-            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false);
+            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false, true, true, false, 3);
 
     private int activeTab = 0;        // 0=Climate, 1=Lights, 2=Music, 3=Settings
     private int settingsSubTab = 0;   // 0=Schedule, 1=Sleep, 2=Sensors, 3=System
@@ -253,6 +254,8 @@ public final class PanelView extends View {
     // Row 2 halves (Early Start / Open Window; or Sleep info + Sleep Now; or Token + Rotate)
     private final RectF setR2Left = new RectF(44, 444, 352, 560);
     private final RectF setR2Right = new RectF(368, 444, 676, 560);
+    private final RectF setOtaLeft = new RectF(44, 176, 476, 292);
+    private final RectF setOtaAuto = new RectF(492, 176, 676, 292);
     private final RectF setTokenReveal = new RectF(44, 444, 476, 560);
     private final RectF setTokenRotate = new RectF(492, 444, 676, 560);
 
@@ -975,10 +978,16 @@ public final class PanelView extends View {
                         "Topic: hearthos/<id>/external/temperature", COL_MUTED, false);
             }
         } else {
-            // System: Signed OTA, Wi-Fi Settings, LAN Bearer Token
-            drawGlassRow(c, setRows[0], "Signed OTA Update (Ed25519)",
+            // System: Signed OTA + Daily Auto-OTA Toggle, Wi-Fi Settings, LAN Bearer Token
+            drawGlassRow(c, setOtaLeft, "Signed OTA Update",
                     snap.otaStatus, snap.otaUpdateReady ? COL_AMBER : COL_TEXT_SUB,
                     "sys_ota".equals(downTarget) || snap.otaUpdateReady);
+            String autoSub = !snap.otaAutoCheck ? "OFF"
+                    : (snap.otaSilentCapable
+                        ? String.format(Locale.US, "%02d:00 Silent", snap.otaCheckHour)
+                        : String.format(Locale.US, "%02d:00 Check", snap.otaCheckHour));
+            drawGlassToggle(c, setOtaAuto, "Auto-OTA", autoSub,
+                    snap.otaAutoCheck, "sys_ota_auto".equals(downTarget));
 
             drawGlassRow(c, setRows[1], "Wi-Fi & Local API",
                     "IP " + snap.localIp + ":8021 · HearthOS v" + OtaManager.CURRENT_VERSION,
@@ -1379,7 +1388,8 @@ public final class PanelView extends View {
                     if (snap.bleSensors.size() >= 2) return "ble_row_1";
                 }
             } else {
-                if (setRows[0].contains(x, y)) return "sys_ota";
+                if (setOtaLeft.contains(x, y)) return "sys_ota";
+                if (setOtaAuto.contains(x, y)) return "sys_ota_auto";
                 if (setRows[1].contains(x, y)) return "sys_wifi";
                 if (setTokenReveal.contains(x, y)) return "sys_token_reveal";
                 if (setTokenRotate.contains(x, y)) return "sys_token_rotate";
@@ -1541,6 +1551,8 @@ public final class PanelView extends View {
             actions.onOpenWifiSettings();
         } else if ("sys_ota".equals(id)) {
             actions.onOtaButtonTap();
+        } else if ("sys_ota_auto".equals(id)) {
+            actions.onToggleAutoOta();
         } else if ("sys_token_reveal".equals(id)) {
             tokenRevealUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L;
         } else if ("sys_token_rotate".equals(id)) {

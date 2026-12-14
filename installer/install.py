@@ -877,15 +877,59 @@ def rollback_device(
         raise RuntimeError(f"Failed to launch stock Stargate before uninstalling HearthOS (rc={rc_launch}): {launch_out.strip()}")
 
     rc_un, un_out = adb.su_shell(f"pm uninstall {HEARTH_PKG}")
-    if rc_un != 0:
+    priv_removed = False
+    rc_priv_chk, priv_out = adb.su_shell("test -d /system/priv-app/HearthOS && echo PRESENT || echo ABSENT")
+    if "PRESENT" in priv_out:
+        rc_rm, rm_out = adb.su_shell(
+            "mount -o remount,rw /system && rm -rf /system/priv-app/HearthOS && sync && mount -o remount,ro /system"
+        )
+        if rc_rm != 0:
+            raise RuntimeError(f"Failed removing /system/priv-app/HearthOS (rc={rc_rm}): {rm_out.strip()}")
+        priv_removed = True
+    if rc_un != 0 and not priv_removed:
         raise RuntimeError(f"Failed to uninstall HearthOS (rc={rc_un}): {un_out.strip()}")
     return {
         "stock_stargate_enabled": True,
         "stock_stargate_launched": True,
         "hearth_uninstalled": True,
+        "priv_app_removed": priv_removed,
         "restored_boot_sha256": restored_boot_sha,
         "skipped_identical_boot_flash": skipped_boot_identical,
     }
+
+
+def install_priv_app(adb: AdbClient, apk_path: Path, run_id: str) -> dict:
+    """Install verified HearthOS APK into /system/priv-app/HearthOS for silent daily Ed25519 OTA updates."""
+    apk_bytes = apk_path.read_bytes()
+    expected_sha1 = hashlib.sha1(apk_bytes).hexdigest()
+    tmp_apk = f"/data/local/tmp/hearth-priv-{run_id}.apk"
+    dest_dir = "/system/priv-app/HearthOS"
+    dest_apk = f"{dest_dir}/HearthOS.apk"
+    adb.push_bytes(apk_bytes, tmp_apk, mode=0o644)
+    try:
+        rc_h, out_h = adb.su_shell(f"sha1sum {tmp_apk} 2>/dev/null || toybox sha1sum {tmp_apk}")
+        actual_tmp = out_h.strip().split()[0].lower() if rc_h == 0 and out_h.strip() else ""
+        if actual_tmp != expected_sha1:
+            raise RuntimeError(f"Staged priv-app APK SHA-1 mismatch: {actual_tmp} != {expected_sha1}")
+        rc_inst, out_inst = adb.su_shell(
+            f"mount -o remount,rw /system && "
+            f"mkdir -p {dest_dir} && "
+            f"cp {tmp_apk} {dest_apk}.tmp && "
+            f"chown 0:0 {dest_dir} {dest_apk}.tmp && "
+            f"chmod 0755 {dest_dir} && chmod 0644 {dest_apk}.tmp && "
+            f"mv {dest_apk}.tmp {dest_apk} && "
+            f"(restorecon -R {dest_dir} 2>/dev/null || true) && "
+            f"sync && mount -o remount,ro /system"
+        )
+        if rc_inst != 0:
+            raise RuntimeError(f"Failed installing /system/priv-app/HearthOS (rc={rc_inst}): {out_inst.strip()}")
+        rc_rb, out_rb = adb.su_shell(f"sha1sum {dest_apk} 2>/dev/null || toybox sha1sum {dest_apk}")
+        actual_dest = out_rb.strip().split()[0].lower() if rc_rb == 0 and out_rb.strip() else ""
+        if actual_dest != expected_sha1:
+            raise RuntimeError(f"Installed priv-app readback SHA-1 mismatch: {actual_dest} != {expected_sha1}")
+        return {"installed": True, "path": dest_apk, "sha1": actual_dest}
+    finally:
+        adb.su_shell(f"rm -f {tmp_apk} 2>/dev/null || true")
 
 
 def main(argv=None) -> int:
@@ -915,7 +959,8 @@ def main(argv=None) -> int:
     ap.add_argument("--relay-inverted", choices=("true", "false"), default=None, help="Explicitly set relay polarity (merged)")
     ap.add_argument("--clear-corrupt-lock", action="store_true", help="Explicitly clear config.corrupt.lock during recovery (requires --relay-inverted)")
     ap.add_argument("--restore-kernel", action="store_true", help="With --rollback: restore immutable stock boot.img")
-    ap.add_argument("--reboot", action="store_true", help="Reboot automatically after verified kernel flash")
+    ap.add_argument("--install-priv-app", action="store_true", help="Also install HearthOS into /system/priv-app/HearthOS for hands-free daily silent OTA updates (requires reboot)")
+    ap.add_argument("--reboot", action="store_true", help="Reboot automatically after verified kernel flash or priv-app promotion")
     args = ap.parse_args(argv)
 
     run_id = secrets.token_hex(6)
@@ -1039,7 +1084,12 @@ def main(argv=None) -> int:
                         _restore_stargate_and_disable_hearth(adb)
                         raise
 
-                    if args.reboot and result.get("kernel_flashed"):
+                    if args.install_priv_app:
+                        result["priv_app"] = install_priv_app(adb, apk_path, run_id)
+                    else:
+                        result["priv_app"] = {"installed": False}
+
+                    if args.reboot and (result.get("kernel_flashed") or result.get("priv_app", {}).get("installed")):
                         try:
                             adb.su_shell("reboot", timeout=5.0)
                         except (EOFError, OSError):

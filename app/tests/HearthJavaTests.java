@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 602);
-        check("0.6.2".equals(vm.version) && vm.versionCode == 602, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 603);
+        check("0.6.3".equals(vm.version) && vm.versionCode == 603, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 603); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 604); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.2", "9.9.9"), pubKeyHex, 602); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.3", "9.9.9"), pubKeyHex, 603); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -378,6 +378,19 @@ public final class HearthJavaTests {
         HearthConfig.SleepTransition stProxNight = HearthConfig.evaluateScreenSleep(true, true, true, true, true, 400L, 60, 300, 0, 18, true);
         check(stProxNight.sleeping && stProxNight.screenOff && stProxNight.targetBacklight == -1,
                 "Proximity peek MUST remain blocked during Night Hours");
+        // v0.6.3: Daily staggered auto-OTA scheduler
+        check(!HearthConfig.shouldRunDailyOtaCheck(false, 2026348, -1, 3, 15, 3, 10, 120L),
+                "Disabled auto-OTA must not trigger");
+        check(!HearthConfig.shouldRunDailyOtaCheck(true, 2026348, -1, 3, 5, 3, 10, 120L),
+                "Must respect per-device minute stagger");
+        check(!HearthConfig.shouldRunDailyOtaCheck(true, 2026348, -1, 3, 15, 3, 10, 30L),
+                "Must wait for >=60s user idle before daily auto-OTA");
+        check(HearthConfig.shouldRunDailyOtaCheck(true, 2026348, -1, 3, 15, 3, 10, 120L),
+                "Must trigger once inside staggered daily window when idle");
+        check(!HearthConfig.shouldRunDailyOtaCheck(true, 2026348, 2026348, 3, 20, 3, 10, 120L),
+                "Must run at most once per calendar day");
+        check(HearthConfig.shouldRunDailyOtaCheck(true, 2026349, 2026348, 3, 15, 3, 10, 120L),
+                "Must run again on the following calendar day");
 
         HearthConfig schedCfg = new HearthConfig();
         schedCfg.preset = "schedule";

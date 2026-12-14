@@ -95,7 +95,9 @@ public final class HearthConfig {
     public volatile String musicWebhookToken = "";
     public volatile String castDefaultStreamUrl = "";
 
-    public volatile boolean otaAutoCheck = false;
+    public volatile boolean otaAutoCheck = true;
+    public volatile boolean otaAutoInstall = true;       // Silent daily auto-install when installed in /system/priv-app
+    public volatile int otaCheckHour = 3;                // 03:00 local (+ per-device minute stagger 0..29)
     public volatile String otaManifestUrl = "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json";
 
     public static String generateRandomHex(int numBytes) {
@@ -209,6 +211,20 @@ public final class HearthConfig {
             return new SleepTransition(true, true, false, 0);
         }
         return new SleepTransition(currentlySleeping, currentlyScreenOff, wasAutoSleptByNight, -1);
+    }
+
+    /** Deterministic daily OTA check window (once per calendar day at targetHour + per-device stagger). */
+    public static boolean shouldRunDailyOtaCheck(
+            boolean autoCheckEnabled, int currentDayKey, int lastCheckedDayKey,
+            int hourOfDay, int minuteOfHour, int targetHour, int staggerMinute, long idleSec) {
+        if (!autoCheckEnabled) return false;
+        if (currentDayKey == lastCheckedDayKey) return false;
+        if (idleSec < 60L) return false;
+        int tgtH = Math.max(0, Math.min(23, targetHour));
+        int tgtM = Math.max(0, Math.min(59, staggerMinute));
+        int nowMin = hourOfDay * 60 + minuteOfHour;
+        int startMin = tgtH * 60 + tgtM;
+        return nowMin >= startMin && nowMin < startMin + 45;
     }
 
     public void rotateApiToken() {
@@ -425,7 +441,13 @@ public final class HearthConfig {
                 cfg.musicWebhookUrl = j.optString("musicWebhookUrl", "");
                 cfg.musicWebhookToken = j.optString("musicWebhookToken", "");
                 cfg.castDefaultStreamUrl = j.optString("castDefaultStreamUrl", "");
-                cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", false);
+                cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", true);
+                cfg.otaAutoInstall = j.optBoolean("otaAutoInstall", true);
+                cfg.otaCheckHour = Math.max(0, Math.min(23, j.optInt("otaCheckHour", 3)));
+                if (!j.has("otaAutoInstall")) {
+                    cfg.otaAutoCheck = true;
+                    cfg.needsMigrationSave = true;
+                }
                 cfg.otaManifestUrl = j.optString("otaManifestUrl", cfg.otaManifestUrl);
                 cfg.polarityKnown = true;
             } catch (Exception e) {
@@ -539,6 +561,8 @@ public final class HearthConfig {
             j.put("musicWebhookTokenSet", musicWebhookToken != null && !musicWebhookToken.isEmpty());
             j.put("castDefaultStreamUrl", stripUrlCredentials(castDefaultStreamUrl));
             j.put("otaAutoCheck", otaAutoCheck);
+            j.put("otaAutoInstall", otaAutoInstall);
+            j.put("otaCheckHour", otaCheckHour);
             j.put("otaManifestUrl", stripUrlCredentials(otaManifestUrl));
         } catch (Exception ignored) {
         }

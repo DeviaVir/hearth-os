@@ -134,6 +134,7 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onCastToggleMute() { if (service != null) service.castToggleMute(); }
     @Override public void onCastPreset(String name) { if (service != null) service.castPreset(name); }
     @Override public void onOtaButtonTap() { if (service != null) service.onOtaButtonTap(); }
+    @Override public void onToggleAutoOta() { if (service != null) service.toggleAutoOta(); }
     @Override public void onRotateApiToken() { if (service != null) service.rotateApiToken(); }
 
     @Override

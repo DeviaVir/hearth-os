@@ -6,6 +6,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -120,6 +121,10 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final boolean openWindowEnabled;
         public final boolean proximityWakeEnabled;
         public final boolean proximitySensorPresent;
+        public final boolean otaAutoCheck;
+        public final boolean otaAutoInstall;
+        public final boolean otaSilentCapable;
+        public final int otaCheckHour;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
@@ -140,7 +145,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 String workStart, String workEnd, double workTargetC, double fallbackTargetC,
                 boolean weekendWorkEnabled, double ecoTargetC, double awayTargetC, double configuredTargetC,
                 double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled,
-                boolean proximityWakeEnabled, boolean proximitySensorPresent) {
+                boolean proximityWakeEnabled, boolean proximitySensorPresent,
+                boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -190,6 +196,10 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.openWindowEnabled = openWindowEnabled;
             this.proximityWakeEnabled = proximityWakeEnabled;
             this.proximitySensorPresent = proximitySensorPresent;
+            this.otaAutoCheck = otaAutoCheck;
+            this.otaAutoInstall = otaAutoInstall;
+            this.otaSilentCapable = otaSilentCapable;
+            this.otaCheckHour = otaCheckHour;
         }
     }
 
@@ -247,6 +257,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile boolean maintenanceSafeOff = false;
     private volatile long otaPendingUntilMonoMs = 0L;
     private volatile int activeOtaSessionId = -1;
+    private volatile int lastAutoOtaDayKey = -1;
     private volatile double lastShtRaw = Double.NaN;
     private volatile double lastShtComp = Double.NaN;
     private volatile double lastHumidity = Double.NaN;
@@ -445,7 +456,21 @@ public final class ThermostatService extends Service implements SensorEventListe
             });
         }
 
-        hal.setBacklight(cfg.activeBrightness);
+        // Zero-flash startup during Night Hours (essential for unattended 03:00 AM silent OTA restarts!)
+        Calendar initCal = Calendar.getInstance();
+        int initMin = initCal.get(Calendar.HOUR_OF_DAY) * 60 + initCal.get(Calendar.MINUTE);
+        boolean initNight = cfg.nightHoursEnabled
+                && HearthConfig.isInMinuteWindow(initMin, cfg.nightStartMinute, cfg.nightEndMinute);
+        if (initNight) {
+            inNightHours = true;
+            wasInNightHours = true;
+            sleeping = true;
+            screenOff = true;
+            autoSleptByNightHours = true;
+            hal.setBacklight(cfg.nightHoursBacklight);
+        } else {
+            hal.setBacklight(cfg.activeBrightness);
+        }
 
         controlExec.scheduleAtFixedRate(new Runnable() {
             @Override
@@ -695,6 +720,17 @@ public final class ThermostatService extends Service implements SensorEventListe
             hal.setBacklight(st.targetBacklight);
         }
         wasInNightHours = nowNight;
+
+        // Daily staggered auto-OTA check (and silent install when granted INSTALL_PACKAGES in /system/priv-app)
+        int dayKey = calNow.get(Calendar.YEAR) * 1000 + calNow.get(Calendar.DAY_OF_YEAR);
+        int staggerMin = Math.abs((cfg.deviceId == null ? "" : cfg.deviceId).hashCode()) % 30;
+        if (HearthConfig.shouldRunDailyOtaCheck(
+                cfg.otaAutoCheck, dayKey, lastAutoOtaDayKey,
+                calNow.get(Calendar.HOUR_OF_DAY), calNow.get(Calendar.MINUTE),
+                cfg.otaCheckHour, staggerMin, idleSec)) {
+            lastAutoOtaDayKey = dayKey;
+            runDailyAutoOtaCheckAsync();
+        }
         if (musicActionStatusUntilMonoMs > 0L && nowMonoMs >= musicActionStatusUntilMonoMs) {
             musicActionStatus = "";
             musicActionStatusUntilMonoMs = 0L;
@@ -786,7 +822,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                 cfg.earlyStartEnabled,
                 cfg.openWindowEnabled,
                 cfg.proximityWakeEnabled,
-                proximitySensor != null);
+                proximitySensor != null,
+                cfg.otaAutoCheck,
+                cfg.otaAutoInstall,
+                hasSilentOtaPermission(),
+                cfg.otaCheckHour);
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
@@ -875,6 +915,90 @@ public final class ThermostatService extends Service implements SensorEventListe
                 publishUiSnapshot();
             }
         });
+    }
+
+    public boolean hasSilentOtaPermission() {
+        try {
+            return checkSelfPermission("android.permission.INSTALL_PACKAGES") == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void toggleAutoOta() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.otaAutoCheck = !cfg.otaAutoCheck;
+                if (cfg.otaAutoCheck) cfg.otaAutoInstall = true;
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    /** Daily background Ed25519-verified OTA check; auto-installs silently ONLY if INSTALL_PACKAGES is granted. */
+    private void runDailyAutoOtaCheckAsync() {
+        if (!otaInFlight.compareAndSet(false, true)) return;
+        boolean queued = safeNetExecute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    OtaManager.VerifiedManifest m = otaManager.checkForUpdate();
+                    if (m.versionCode <= OtaManager.CURRENT_VERSION_CODE) {
+                        otaStatus = "Up to date (v" + m.version + ")";
+                        otaInFlight.set(false);
+                        publishUiSnapshot();
+                        return;
+                    }
+                    if (!cfg.otaAutoInstall || !hasSilentOtaPermission()) {
+                        pendingOtaManifest.set(m);
+                        otaStatus = "v" + m.version + " ready · Tap to Install";
+                        otaInFlight.set(false);
+                        publishUiSnapshot();
+                        return;
+                    }
+                    // Silent privileged unattended install (zero screen wake, safe-OFF relay interlock!)
+                    otaStatus = "Auto-updating to v" + m.version + "...";
+                    publishUiSnapshot();
+                    File apk = otaManager.downloadAndVerifyArtifact(m);
+                    Boolean safeOffOk = controlExec.submit(new Callable<Boolean>() {
+                        @Override
+                        public Boolean call() {
+                            if (!cfg.polarityKnown) return false;
+                            otaPendingUntilMonoMs = SystemClock.elapsedRealtime() + OTA_SAFE_OFF_WINDOW_MS;
+                            maintenanceSafeOff = true;
+                            HardwareHal.RelayResult rr = hal.setRelay0Atomic(cfg.relayInverted);
+                            if (rr.confirmedPhysical != null) {
+                                boolean confirmedLogical = cfg.relayInverted ? !rr.confirmedPhysical : rr.confirmedPhysical;
+                                thermostat.confirmRelayState(confirmedLogical, monotonicSec());
+                            }
+                            if (!rr.writeOk) {
+                                maintenanceSafeOff = false;
+                                otaPendingUntilMonoMs = 0L;
+                            }
+                            return rr.writeOk;
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                    if (!Boolean.TRUE.equals(safeOffOk)) {
+                        throw new IllegalStateException("Safe-OFF confirmation failed before auto-OTA");
+                    }
+                    stagePackageInstallerSession(apk);
+                    otaStatus = "Installing v" + m.version + " silently...";
+                    publishUiSnapshot();
+                } catch (Exception e) {
+                    maintenanceSafeOff = false;
+                    otaPendingUntilMonoMs = 0L;
+                    activeOtaSessionId = -1;
+                    otaStatus = "Auto-OTA: " + e.getMessage();
+                    otaInFlight.set(false);
+                    publishUiSnapshot();
+                }
+            }
+        });
+        if (!queued) {
+            otaInFlight.set(false);
+        }
     }
 
     private synchronized void syncProximityRegistration() {
@@ -1909,6 +2033,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                             .put("wall_sec", lastPlayRequestWallSec));
                     j.put("ota_status", otaStatus);
                     j.put("ota_update_ready", pendingOtaManifest.get() != null);
+                    j.put("ota_silent_capable", hasSilentOtaPermission());
+                    j.put("ota_auto_check", cfg.otaAutoCheck);
+                    j.put("ota_auto_install", cfg.otaAutoInstall);
+                    j.put("ota_check_hour", cfg.otaCheckHour);
                 } catch (Exception ignored) {
                 }
                 return j;
@@ -2067,6 +2195,13 @@ public final class ThermostatService extends Service implements SensorEventListe
                             }
                             if (patch.has("otaAutoCheck")) {
                                 cfg.otaAutoCheck = patch.optBoolean("otaAutoCheck", cfg.otaAutoCheck);
+                            }
+                            if (patch.has("otaAutoInstall")) {
+                                cfg.otaAutoInstall = patch.optBoolean("otaAutoInstall", cfg.otaAutoInstall);
+                            }
+                            if (patch.has("otaCheckHour")) {
+                                int oh = patch.optInt("otaCheckHour", cfg.otaCheckHour);
+                                if (oh >= 0 && oh <= 23) cfg.otaCheckHour = oh;
                             }
                             if (patch.has("otaManifestUrl")) {
                                 String mu = patch.optString("otaManifestUrl", "").trim();
@@ -2449,9 +2584,14 @@ public final class ThermostatService extends Service implements SensorEventListe
                                     if (!Boolean.TRUE.equals(safeOffOk)) {
                                         throw new IllegalStateException("Safe-OFF confirmation failed before OTA install");
                                     }
-                                    wakeFromSleep();
+                                    final boolean silentOk = hasSilentOtaPermission();
+                                    if (!silentOk) {
+                                        wakeFromSleep();
+                                    }
                                     stagePackageInstallerSession(apk);
-                                    otaStatus = "Confirm v" + verifiedTarget.version + " install prompt";
+                                    otaStatus = silentOk
+                                            ? ("Installing v" + verifiedTarget.version + " silently...")
+                                            : ("Confirm v" + verifiedTarget.version + " install prompt");
                                 } catch (Exception e) {
                                     maintenanceSafeOff = false;
                                     otaPendingUntilMonoMs = 0L;
@@ -2466,11 +2606,13 @@ public final class ThermostatService extends Service implements SensorEventListe
                             otaInFlight.set(false);
                             throw new IllegalStateException("Network executor busy — retry shortly");
                         }
+                        boolean silentCapable = hasSilentOtaPermission();
                         out.put("ok", true);
-                        out.put("status", "staging_signed_update");
+                        out.put("status", silentCapable ? "installing_signed_update_silently" : "staging_signed_update");
                         out.put("target_version", target.version);
                         out.put("target_version_code", target.versionCode);
-                        out.put("requires_screen_confirm", true);
+                        out.put("silent_capable", silentCapable);
+                        out.put("requires_screen_confirm", !silentCapable);
                         return out;
                     } catch (Exception e) {
                         otaInFlight.set(false);
