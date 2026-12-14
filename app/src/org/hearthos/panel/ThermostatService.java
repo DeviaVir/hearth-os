@@ -118,6 +118,8 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final double learnedHeatRateCPerHr;
         public final boolean earlyStartEnabled;
         public final boolean openWindowEnabled;
+        public final boolean proximityWakeEnabled;
+        public final boolean proximitySensorPresent;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
@@ -137,7 +139,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 boolean nightHoursEnabled, String nightStart, String nightEnd, boolean inNightHours,
                 String workStart, String workEnd, double workTargetC, double fallbackTargetC,
                 boolean weekendWorkEnabled, double ecoTargetC, double awayTargetC, double configuredTargetC,
-                double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled) {
+                double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled,
+                boolean proximityWakeEnabled, boolean proximitySensorPresent) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -185,6 +188,8 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.learnedHeatRateCPerHr = learnedHeatRateCPerHr;
             this.earlyStartEnabled = earlyStartEnabled;
             this.openWindowEnabled = openWindowEnabled;
+            this.proximityWakeEnabled = proximityWakeEnabled;
+            this.proximitySensorPresent = proximitySensorPresent;
         }
     }
 
@@ -195,6 +200,14 @@ public final class ThermostatService extends Service implements SensorEventListe
     private final IBinder binder = new LocalBinder();
     private PowerManager.WakeLock wakeLock;
     private SensorManager sensorManager;
+    private Sensor proximitySensor;
+    private volatile boolean proximityRegistered = false;
+    private volatile float lastProximityValue = Float.NaN;
+    private volatile float proximityMaxRange = 5.0f;
+    private volatile boolean proximitySeenFar = false;
+    private volatile boolean lastProximityNear = false;
+    private final AtomicLong proximityTransitions = new AtomicLong(0L);
+    private volatile long proximityPeekUntilMonoMs = 0L;
 
     private File cfgFile;
     private HearthConfig cfg;
@@ -330,6 +343,11 @@ public final class ThermostatService extends Service implements SensorEventListe
             if (light != null) {
                 sensorManager.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL);
             }
+            proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+            if (proximitySensor != null && proximitySensor.getMaximumRange() > 0f) {
+                proximityMaxRange = proximitySensor.getMaximumRange();
+            }
+            syncProximityRegistration();
         }
 
         bleScanner = new BleBthomeScanner(this, new BleBthomeScanner.Listener() {
@@ -662,10 +680,14 @@ public final class ThermostatService extends Service implements SensorEventListe
         boolean nowNight = cfg.nightHoursEnabled
                 && HearthConfig.isInMinuteWindow(minuteOfDay, cfg.nightStartMinute, cfg.nightEndMinute);
         inNightHours = nowNight;
+        if (nowNight) {
+            proximityPeekUntilMonoMs = 0L;
+        }
+        boolean proxPeekActive = !nowNight && cfg.proximityWakeEnabled && nowMonoMs < proximityPeekUntilMonoMs;
         HearthConfig.SleepTransition st = HearthConfig.evaluateScreenSleep(
                 nowNight, wasInNightHours, sleeping, screenOff, autoSleptByNightHours,
                 idleSec, cfg.sleepTimeoutSec, cfg.screenOffTimeoutSec,
-                cfg.nightHoursBacklight, cfg.dimBrightness);
+                cfg.nightHoursBacklight, cfg.dimBrightness, proxPeekActive);
         sleeping = st.sleeping;
         screenOff = st.screenOff;
         autoSleptByNightHours = st.autoSleptByNightHours;
@@ -762,7 +784,9 @@ public final class ThermostatService extends Service implements SensorEventListe
                 cfg.targetC,
                 cfg.learnedHeatRateCPerHr,
                 cfg.earlyStartEnabled,
-                cfg.openWindowEnabled);
+                cfg.openWindowEnabled,
+                cfg.proximityWakeEnabled,
+                proximitySensor != null);
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
@@ -823,6 +847,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         sleeping = true;
         screenOff = true;
         autoSleptByNightHours = false;
+        proximityPeekUntilMonoMs = 0L;
         hal.setBacklight(cfg.nightHoursBacklight);
         publishUiSnapshot();
     }
@@ -831,11 +856,56 @@ public final class ThermostatService extends Service implements SensorEventListe
         sleeping = false;
         screenOff = false;
         autoSleptByNightHours = false;
+        proximityPeekUntilMonoMs = 0L;
         lastInteractionMonoMs = SystemClock.elapsedRealtime();
-        // Bedroom safety: dim wake during night hours or dark room (lux <= threshold or NaN)
+        // Bedroom safety: dim wake during night hours or dark room (lux <= threshold)
         boolean dimWake = inNightHours || (!Float.isNaN(lastLux) && lastLux <= cfg.nightLuxThreshold);
         hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
         publishUiSnapshot();
+    }
+
+    public void toggleProximityWakeEnabled() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.proximityWakeEnabled = !cfg.proximityWakeEnabled;
+                if (!cfg.proximityWakeEnabled) proximityPeekUntilMonoMs = 0L;
+                syncProximityRegistration();
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    private synchronized void syncProximityRegistration() {
+        if (sensorManager == null || proximitySensor == null) return;
+        if (cfg.proximityWakeEnabled && !proximityRegistered) {
+            try {
+                proximitySeenFar = false;
+                lastProximityNear = false;
+                sensorManager.registerListener(this, proximitySensor, SensorManager.SENSOR_DELAY_NORMAL);
+                proximityRegistered = true;
+            } catch (Exception ignored) {
+            }
+        } else if (!cfg.proximityWakeEnabled && proximityRegistered) {
+            try {
+                sensorManager.unregisterListener(this, proximitySensor);
+            } catch (Exception ignored) {
+            }
+            proximityRegistered = false;
+        }
+    }
+
+    private void onProximityDetected() {
+        if (!cfg.proximityWakeEnabled || inNightHours || !sleeping) return;
+        long nowMs = SystemClock.elapsedRealtime();
+        proximityPeekUntilMonoMs = nowMs + (Math.max(15L, cfg.sleepTimeoutSec) * 1000L);
+        if (screenOff) {
+            screenOff = false;
+            autoSleptByNightHours = false;
+            hal.setBacklight(cfg.dimBrightness);
+            publishUiSnapshot();
+        }
     }
 
     public void toggleNightHoursEnabled() {
@@ -1742,6 +1812,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("backlight", hal.getBacklight());
                     j.put("sleep_timeout_sec", cfg.sleepTimeoutSec);
                     j.put("screen_off_timeout_sec", cfg.screenOffTimeoutSec);
+                    j.put("proximity_wake_enabled", cfg.proximityWakeEnabled);
+                    j.put("proximity_sensor_present", proximitySensor != null);
+                    j.put("proximity_value", Float.isNaN(lastProximityValue) ? JSONObject.NULL : lastProximityValue);
+                    j.put("proximity_max_range", proximityMaxRange);
+                    j.put("proximity_transitions", proximityTransitions.get());
                     j.put("night_hours_enabled", cfg.nightHoursEnabled);
                     j.put("night_start", HearthConfig.formatMinute(cfg.nightStartMinute));
                     j.put("night_end", HearthConfig.formatMinute(cfg.nightEndMinute));
@@ -1901,6 +1976,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.has("dimBrightness")) {
                                 int db = patch.optInt("dimBrightness", cfg.dimBrightness);
                                 if (db >= 1 && db <= 80) cfg.dimBrightness = db;
+                            }
+                            if (patch.has("proximityWakeEnabled")) {
+                                cfg.proximityWakeEnabled = patch.optBoolean("proximityWakeEnabled", cfg.proximityWakeEnabled);
+                                if (!cfg.proximityWakeEnabled) proximityPeekUntilMonoMs = 0L;
+                                syncProximityRegistration();
                             }
                             if (patch.has("activeBrightness")) {
                                 int ab = patch.optInt("activeBrightness", cfg.activeBrightness);
@@ -2420,6 +2500,22 @@ public final class ThermostatService extends Service implements SensorEventListe
     public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_LIGHT && event.values.length > 0) {
             lastLux = event.values[0];
+        } else if (event.sensor.getType() == Sensor.TYPE_PROXIMITY && event.values.length > 0) {
+            float val = event.values[0];
+            float maxR = event.sensor.getMaximumRange();
+            if (maxR > 0f) proximityMaxRange = maxR;
+            lastProximityValue = val;
+            boolean isNear = val < Math.min(5.0f, Math.max(0.5f, proximityMaxRange));
+            if (!isNear) {
+                proximitySeenFar = true;
+                lastProximityNear = false;
+            } else if (proximitySeenFar && !lastProximityNear) {
+                lastProximityNear = true;
+                proximityTransitions.incrementAndGet();
+                onProximityDetected();
+            } else {
+                lastProximityNear = true;
+            }
         }
     }
 

@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 601);
-        check("0.6.1".equals(vm.version) && vm.versionCode == 601, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 602);
+        check("0.6.2".equals(vm.version) && vm.versionCode == 602, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 602); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 603); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.1", "9.9.9"), pubKeyHex, 601); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.2", "9.9.9"), pubKeyHex, 602); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -368,6 +368,16 @@ public final class HearthJavaTests {
         HearthConfig.SleepTransition stNight20 = HearthConfig.evaluateScreenSleep(true, true, false, false, false, 20L, 60, 300, 0, 18);
         check(stNight20.sleeping && stNight20.screenOff && stNight20.autoSleptByNightHours && stNight20.targetBacklight == 0,
                 "20s idle during night hours must turn screen off (0)");
+        // v0.6.2: Daytime proximity peek shows ONLY dim Time+Temp (sleeping=true, screenOff=false), blocked during Night Hours
+        HearthConfig.SleepTransition stProxPeek = HearthConfig.evaluateScreenSleep(false, false, true, true, false, 400L, 60, 300, 0, 18, true);
+        check(stProxPeek.sleeping && !stProxPeek.screenOff && stProxPeek.targetBacklight == 18,
+                "Daytime proximity peek from screen-off must show dim Time+Temp sleep screen");
+        HearthConfig.SleepTransition stProxExpire = HearthConfig.evaluateScreenSleep(false, false, true, false, false, 460L, 60, 300, 0, 18, false);
+        check(stProxExpire.sleeping && stProxExpire.screenOff && stProxExpire.targetBacklight == 0,
+                "When daytime proximity peek expires, screen must turn back off (0)");
+        HearthConfig.SleepTransition stProxNight = HearthConfig.evaluateScreenSleep(true, true, true, true, true, 400L, 60, 300, 0, 18, true);
+        check(stProxNight.sleeping && stProxNight.screenOff && stProxNight.targetBacklight == -1,
+                "Proximity peek MUST remain blocked during Night Hours");
 
         HearthConfig schedCfg = new HearthConfig();
         schedCfg.preset = "schedule";

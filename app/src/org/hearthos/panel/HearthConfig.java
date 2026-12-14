@@ -74,6 +74,7 @@ public final class HearthConfig {
     public volatile float nightLuxThreshold = 8.0f;
     public volatile int sleepTimeoutSec = 60;            // 60s idle -> dim clock+temp screen
     public volatile int screenOffTimeoutSec = 300;       // 5 min idle -> screen backlight completely OFF (0)
+    public volatile boolean proximityWakeEnabled = true; // Daytime-only close-range proximity peek (Time+Temp)
 
     public volatile String hueBridgeIp = "";
     public volatile String hueAppKey = "";
@@ -165,6 +166,16 @@ public final class HearthConfig {
             boolean currentlySleeping, boolean currentlyScreenOff, boolean wasAutoSleptByNight,
             long idleSec, int sleepTimeoutSec, int screenOffTimeoutSec,
             int nightHoursBacklight, int dimSleepBacklight) {
+        return evaluateScreenSleep(
+                nowNight, wasInNightHours, currentlySleeping, currentlyScreenOff, wasAutoSleptByNight,
+                idleSec, sleepTimeoutSec, screenOffTimeoutSec, nightHoursBacklight, dimSleepBacklight, false);
+    }
+
+    public static SleepTransition evaluateScreenSleep(
+            boolean nowNight, boolean wasInNightHours,
+            boolean currentlySleeping, boolean currentlyScreenOff, boolean wasAutoSleptByNight,
+            long idleSec, int sleepTimeoutSec, int screenOffTimeoutSec,
+            int nightHoursBacklight, int dimSleepBacklight, boolean proximityPeekActive) {
         int dimSec = Math.max(10, sleepTimeoutSec);
         int offSec = Math.max(dimSec + 10, screenOffTimeoutSec);
         if (nowNight) {
@@ -175,6 +186,11 @@ public final class HearthConfig {
                 return new SleepTransition(true, true, true, nightHoursBacklight);
             }
             return new SleepTransition(currentlySleeping, currentlyScreenOff, wasAutoSleptByNight, -1);
+        }
+        // Daytime proximity peek: keep dim Time+Temp screen visible (never full wake) until peek expires
+        if (proximityPeekActive && currentlySleeping) {
+            int bl = currentlyScreenOff ? dimSleepBacklight : -1;
+            return new SleepTransition(true, false, false, bl);
         }
         // Outside night hours: 2-stage daytime idle (60s -> dim time+temp, 5 min -> backlight 0 until touched)
         if (idleSec >= offSec) {
@@ -388,6 +404,7 @@ public final class HearthConfig {
                 cfg.nightLuxThreshold = (float) clampFinite(j.optDouble("nightLuxThreshold", 8.0), 0.0, 200.0, 8.0);
                 cfg.sleepTimeoutSec = Math.max(15, Math.min(3600, j.optInt("sleepTimeoutSec", 60)));
                 cfg.screenOffTimeoutSec = Math.max(30, Math.min(7200, j.optInt("screenOffTimeoutSec", 300)));
+                cfg.proximityWakeEnabled = j.optBoolean("proximityWakeEnabled", true);
                 if (!j.has("screenOffTimeoutSec")) {
                     if (cfg.sleepTimeoutSec == 45) cfg.sleepTimeoutSec = 60;
                     cfg.needsMigrationSave = true;
@@ -504,6 +521,7 @@ public final class HearthConfig {
             j.put("nightLuxThreshold", nightLuxThreshold);
             j.put("sleepTimeoutSec", sleepTimeoutSec);
             j.put("screenOffTimeoutSec", screenOffTimeoutSec);
+            j.put("proximityWakeEnabled", proximityWakeEnabled);
             j.put("hueBridgeIp", hueBridgeIp);
             j.put("huePaired", hueAppKey != null && !hueAppKey.isEmpty());
             j.put("hueCertPinned", hueCertPinSha256 != null && !hueCertPinSha256.isEmpty());

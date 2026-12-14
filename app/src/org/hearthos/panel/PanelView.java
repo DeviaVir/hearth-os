@@ -53,6 +53,7 @@ public final class PanelView extends View {
         void onAdjustFallbackTarget(double deltaC);
         void onToggleEarlyStart();
         void onToggleOpenWindow();
+        void onToggleProximityWake();
         void onRefreshCastSpeakers();
         void onPairDiscoveredHue(String preferredIp);
         void onToggleHueGroup(String groupId, boolean newState);
@@ -147,7 +148,7 @@ public final class PanelView extends View {
             Collections.<CastClient.SpeakerInfo>emptyList(),
             "Chill Mix,Focus,Morning", "",
             true, "23:00", "07:09", false,
-            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true);
+            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false);
 
     private int activeTab = 0;        // 0=Climate, 1=Lights, 2=Music, 3=Settings
     private int settingsSubTab = 0;   // 0=Schedule, 1=Sleep, 2=Sensors, 3=System
@@ -915,9 +916,9 @@ public final class PanelView extends View {
                     "Dim to Time & Temp at 60s · Screen Off at 5m · Tap wakes",
                     COL_TEXT_SUB, false);
 
-            drawGlassRow(c, setR2Left, "Night Hours Backlight",
-                    snap.nightHoursEnabled ? "Pitch Black (0) · 20s idle" : "Disabled (Daytime rules apply)",
-                    snap.nightHoursEnabled ? COL_AMBER : COL_MUTED, false);
+            drawGlassToggle(c, setR2Left, "Proximity Peek",
+                    snap.proximityWakeEnabled ? "ON · Day Time+Temp" : "OFF",
+                    snap.proximityWakeEnabled, "sys_prox_toggle".equals(downTarget));
             boolean slDown = "sys_sleep".equals(downTarget);
             drawPill(c, setR2Right, 26f, slDown ? COL_PILL_WHITE : COL_GLASS, COL_GLASS_RIM, 1f);
             pText.setTextAlign(Paint.Align.CENTER);
@@ -1369,6 +1370,7 @@ public final class PanelView extends View {
                 if (setR0MidPlus.contains(x, y)) return "sys_ns_plus";
                 if (setR0RightMinus.contains(x, y)) return "sys_ne_minus";
                 if (setR0RightPlus.contains(x, y)) return "sys_ne_plus";
+                if (setR2Left.contains(x, y)) return "sys_prox_toggle";
                 if (setR2Right.contains(x, y)) return "sys_sleep";
             } else if (settingsSubTab == 2) {
                 if (setRows[1].contains(x, y) && !snap.bleSensors.isEmpty()) return "ble_row_0";
@@ -1533,6 +1535,8 @@ public final class PanelView extends View {
             actions.onToggleEarlyStart();
         } else if ("sys_win_toggle".equals(id)) {
             actions.onToggleOpenWindow();
+        } else if ("sys_prox_toggle".equals(id)) {
+            actions.onToggleProximityWake();
         } else if ("sys_wifi".equals(id)) {
             actions.onOpenWifiSettings();
         } else if ("sys_ota".equals(id)) {
