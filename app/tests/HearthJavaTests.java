@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 505);
-        check("0.5.5".equals(vm.version) && vm.versionCode == 505, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 506);
+        check("0.5.6".equals(vm.version) && vm.versionCode == 506, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 506); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 507); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.5", "9.9.9"), pubKeyHex, 505); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.5.6", "9.9.9"), pubKeyHex, 506); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -350,6 +350,24 @@ public final class HearthJavaTests {
         check(HearthConfig.isInMinuteWindow(2 * 60 + 30, 23 * 60, 7 * 60 + 9), "02:30 must be inside 23:00-07:09");
         check(HearthConfig.isInMinuteWindow(7 * 60 + 8, 23 * 60, 7 * 60 + 9), "07:08 must be inside 23:00-07:09");
         check(!HearthConfig.isInMinuteWindow(7 * 60 + 9, 23 * 60, 7 * 60 + 9), "07:09 must exit 23:00-07:09");
+
+        // v0.5.6: 2-stage screen sleep (Active -> 60s Dim Clock+Temp -> 300s Screen Off, plus Night Hours)
+        HearthConfig.SleepTransition st59 = HearthConfig.evaluateScreenSleep(false, false, false, false, false, 59L, 60, 300, 0, 18);
+        check(!st59.sleeping && !st59.screenOff && st59.targetBacklight == -1, "59s daytime idle must stay active");
+        HearthConfig.SleepTransition st60 = HearthConfig.evaluateScreenSleep(false, false, false, false, false, 60L, 60, 300, 0, 18);
+        check(st60.sleeping && !st60.screenOff && st60.targetBacklight == 18, "60s daytime idle must dim to clock+temp");
+        HearthConfig.SleepTransition st180 = HearthConfig.evaluateScreenSleep(false, false, true, false, false, 180L, 60, 300, 0, 18);
+        check(st180.sleeping && !st180.screenOff && st180.targetBacklight == -1, "180s daytime must stay dimmed");
+        HearthConfig.SleepTransition st300 = HearthConfig.evaluateScreenSleep(false, false, true, false, false, 300L, 60, 300, 0, 18);
+        check(st300.sleeping && st300.screenOff && st300.targetBacklight == 0, "300s daytime idle must turn backlight off (0)");
+        HearthConfig.SleepTransition stManual = HearthConfig.evaluateScreenSleep(false, false, true, true, false, 70L, 60, 300, 0, 18);
+        check(stManual.sleeping && stManual.screenOff && stManual.targetBacklight == -1, "Manual Sleep Now must stay off past 60s");
+        HearthConfig.SleepTransition stNightFromDim = HearthConfig.evaluateScreenSleep(true, false, true, false, false, 90L, 60, 300, 0, 18);
+        check(stNightFromDim.sleeping && stNightFromDim.screenOff && stNightFromDim.autoSleptByNightHours && stNightFromDim.targetBacklight == 0,
+                "Entering night hours from dimmed clock must immediately turn screen off (0)");
+        HearthConfig.SleepTransition stNight20 = HearthConfig.evaluateScreenSleep(true, true, false, false, false, 20L, 60, 300, 0, 18);
+        check(stNight20.sleeping && stNight20.screenOff && stNight20.autoSleptByNightHours && stNight20.targetBacklight == 0,
+                "20s idle during night hours must turn screen off (0)");
 
         HearthConfig schedCfg = new HearthConfig();
         schedCfg.preset = "schedule";

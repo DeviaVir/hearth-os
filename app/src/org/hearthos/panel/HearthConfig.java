@@ -62,6 +62,7 @@ public final class HearthConfig {
     public volatile String bleSensorMac = "";
 
     public volatile int activeBrightness = 150;
+    public volatile int dimBrightness = 18;              // Dimmed ambient clock+temp after 60s idle
     public volatile int nightWakeBrightness = 28;
     public volatile int nightBrightness = 1;
     public volatile boolean nightHoursEnabled = true;
@@ -69,7 +70,8 @@ public final class HearthConfig {
     public volatile int nightEndMinute = 7 * 60 + 9;     // 07:09
     public volatile int nightHoursBacklight = 0;         // True black screen-off during scheduled night hours
     public volatile float nightLuxThreshold = 8.0f;
-    public volatile int sleepTimeoutSec = 45;
+    public volatile int sleepTimeoutSec = 60;            // 60s idle -> dim clock+temp screen
+    public volatile int screenOffTimeoutSec = 300;       // 5 min idle -> screen backlight completely OFF (0)
 
     public volatile String hueBridgeIp = "";
     public volatile String hueAppKey = "";
@@ -139,6 +141,56 @@ public final class HearthConfig {
             return minuteOfDay >= startMin && minuteOfDay < endMin;
         }
         return minuteOfDay >= startMin || minuteOfDay < endMin;
+    }
+
+    /** Pure deterministic 2-stage screen sleep/backlight transition (Active -> Dim Clock -> Screen Off). */
+    public static final class SleepTransition {
+        public final boolean sleeping;
+        public final boolean screenOff;
+        public final boolean autoSleptByNightHours;
+        public final int targetBacklight; // -1 = unchanged
+
+        public SleepTransition(boolean sleeping, boolean screenOff, boolean autoSleptByNightHours, int targetBacklight) {
+            this.sleeping = sleeping;
+            this.screenOff = screenOff;
+            this.autoSleptByNightHours = autoSleptByNightHours;
+            this.targetBacklight = targetBacklight;
+        }
+    }
+
+    public static SleepTransition evaluateScreenSleep(
+            boolean nowNight, boolean wasInNightHours,
+            boolean currentlySleeping, boolean currentlyScreenOff, boolean wasAutoSleptByNight,
+            long idleSec, int sleepTimeoutSec, int screenOffTimeoutSec,
+            int nightHoursBacklight, int dimSleepBacklight) {
+        int dimSec = Math.max(10, sleepTimeoutSec);
+        int offSec = Math.max(dimSec + 10, screenOffTimeoutSec);
+        if (nowNight) {
+            if (!currentlySleeping && idleSec >= 20L) {
+                return new SleepTransition(true, true, true, nightHoursBacklight);
+            }
+            if (currentlySleeping && (!currentlyScreenOff || !wasAutoSleptByNight)) {
+                return new SleepTransition(true, true, true, nightHoursBacklight);
+            }
+            return new SleepTransition(currentlySleeping, currentlyScreenOff, wasAutoSleptByNight, -1);
+        }
+        // Outside night hours: 2-stage daytime idle (60s -> dim time+temp, 5 min -> backlight 0 until touched)
+        if (idleSec >= offSec) {
+            if (!currentlySleeping || !currentlyScreenOff || wasAutoSleptByNight) {
+                return new SleepTransition(true, true, false, 0);
+            }
+            return new SleepTransition(true, true, false, -1);
+        }
+        if (idleSec >= dimSec) {
+            if (!currentlySleeping) {
+                return new SleepTransition(true, false, false, dimSleepBacklight);
+            }
+            return new SleepTransition(currentlySleeping, currentlyScreenOff, wasAutoSleptByNight, -1);
+        }
+        if (wasInNightHours && currentlySleeping && wasAutoSleptByNight) {
+            return new SleepTransition(true, true, false, 0);
+        }
+        return new SleepTransition(currentlySleeping, currentlyScreenOff, wasAutoSleptByNight, -1);
     }
 
     public void rotateApiToken() {
@@ -322,6 +374,7 @@ public final class HearthConfig {
                 cfg.openWindowEnabled = j.optBoolean("openWindowEnabled", true);
                 cfg.bleSensorMac = j.optString("bleSensorMac", "");
                 cfg.activeBrightness = Math.max(10, Math.min(255, j.optInt("activeBrightness", 150)));
+                cfg.dimBrightness = Math.max(1, Math.min(80, j.optInt("dimBrightness", 18)));
                 cfg.nightWakeBrightness = Math.max(5, Math.min(80, j.optInt("nightWakeBrightness", 28)));
                 cfg.nightBrightness = Math.max(0, Math.min(40, j.optInt("nightBrightness", 1)));
                 cfg.nightHoursEnabled = j.optBoolean("nightHoursEnabled", true);
@@ -329,7 +382,12 @@ public final class HearthConfig {
                 cfg.nightEndMinute = Math.max(0, Math.min(1439, j.optInt("nightEndMinute", 7 * 60 + 9)));
                 cfg.nightHoursBacklight = Math.max(0, Math.min(20, j.optInt("nightHoursBacklight", 0)));
                 cfg.nightLuxThreshold = (float) clampFinite(j.optDouble("nightLuxThreshold", 8.0), 0.0, 200.0, 8.0);
-                cfg.sleepTimeoutSec = Math.max(15, Math.min(3600, j.optInt("sleepTimeoutSec", 45)));
+                cfg.sleepTimeoutSec = Math.max(15, Math.min(3600, j.optInt("sleepTimeoutSec", 60)));
+                cfg.screenOffTimeoutSec = Math.max(30, Math.min(7200, j.optInt("screenOffTimeoutSec", 300)));
+                if (!j.has("screenOffTimeoutSec")) {
+                    if (cfg.sleepTimeoutSec == 45) cfg.sleepTimeoutSec = 60;
+                    cfg.needsMigrationSave = true;
+                }
                 cfg.hueBridgeIp = j.optString("hueBridgeIp", "");
                 cfg.hueAppKey = j.optString("hueAppKey", "");
                 cfg.hueCertPinSha256 = j.optString("hueCertPinSha256", "");
@@ -428,6 +486,7 @@ public final class HearthConfig {
             j.put("openWindowEnabled", openWindowEnabled);
             j.put("bleSensorMac", bleSensorMac);
             j.put("activeBrightness", activeBrightness);
+            j.put("dimBrightness", dimBrightness);
             j.put("nightWakeBrightness", nightWakeBrightness);
             j.put("nightBrightness", nightBrightness);
             j.put("nightHoursEnabled", nightHoursEnabled);
@@ -438,6 +497,7 @@ public final class HearthConfig {
             j.put("nightHoursBacklight", nightHoursBacklight);
             j.put("nightLuxThreshold", nightLuxThreshold);
             j.put("sleepTimeoutSec", sleepTimeoutSec);
+            j.put("screenOffTimeoutSec", screenOffTimeoutSec);
             j.put("hueBridgeIp", hueBridgeIp);
             j.put("huePaired", hueAppKey != null && !hueAppKey.isEmpty());
             j.put("hueCertPinned", hueCertPinSha256 != null && !hueCertPinSha256.isEmpty());

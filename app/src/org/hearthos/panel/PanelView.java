@@ -84,7 +84,7 @@ public final class PanelView extends View {
     private static final int COL_HEALTHY = Color.parseColor("#5AD8A6");
     private static final int COL_FAULT = Color.parseColor("#FF6B66");
     private static final int COL_FAULT_BG = Color.parseColor("#331214");
-    private static final int COL_NIGHT_AMBER = Color.parseColor("#A06A42");
+    private static final int COL_NIGHT_AMBER = Color.parseColor("#C98A4B");
     private static final int COL_NIGHT_HINT = Color.parseColor("#543A26");
     private static final int COL_BORDER = Color.parseColor("#27272D");
 
@@ -1007,7 +1007,7 @@ public final class PanelView extends View {
         if (systemPage == 0) {
             // Row 0: Night Sleep Toggle + Start/End 30-min Steppers
             drawToggleTile(c, sysNightToggle, "Night Sleep",
-                    snap.nightHoursEnabled ? "ON · Screen Off" : "OFF · 45s Dim",
+                    snap.nightHoursEnabled ? "ON · Screen Off" : "OFF · 60s Dim",
                     snap.nightHoursEnabled, "sys_night_toggle".equals(downTarget));
             drawStepperTile(c, sysNightStartBox, "Sleep Start", snap.nightStart,
                     snap.nightHoursEnabled, "sys_ns_minus".equals(downTarget), "sys_ns_plus".equals(downTarget));

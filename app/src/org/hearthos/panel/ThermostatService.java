@@ -241,6 +241,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile double lastCpuC = Double.NaN;
     private volatile String cachedLocalIp = "127.0.0.1";
     private volatile boolean sleeping = false;
+    private volatile boolean screenOff = false;
     private volatile boolean autoSleptByNightHours = false;
     private volatile boolean inNightHours = false;
     private volatile boolean wasInNightHours = false;
@@ -661,23 +662,15 @@ public final class ThermostatService extends Service implements SensorEventListe
         boolean nowNight = cfg.nightHoursEnabled
                 && HearthConfig.isInMinuteWindow(minuteOfDay, cfg.nightStartMinute, cfg.nightEndMinute);
         inNightHours = nowNight;
-        if (nowNight) {
-            if (!sleeping && idleSec >= 20L) {
-                sleeping = true;
-                autoSleptByNightHours = true;
-                hal.setBacklight(cfg.nightHoursBacklight);
-            }
-        } else {
-            if (wasInNightHours && sleeping && autoSleptByNightHours) {
-                sleeping = false;
-                autoSleptByNightHours = false;
-                lastInteractionMonoMs = nowMonoMs;
-                hal.setBacklight(cfg.activeBrightness);
-            } else if (!cfg.nightHoursEnabled && !sleeping && idleSec >= cfg.sleepTimeoutSec) {
-                sleeping = true;
-                autoSleptByNightHours = false;
-                hal.setBacklight(cfg.nightBrightness);
-            }
+        HearthConfig.SleepTransition st = HearthConfig.evaluateScreenSleep(
+                nowNight, wasInNightHours, sleeping, screenOff, autoSleptByNightHours,
+                idleSec, cfg.sleepTimeoutSec, cfg.screenOffTimeoutSec,
+                cfg.nightHoursBacklight, cfg.dimBrightness);
+        sleeping = st.sleeping;
+        screenOff = st.screenOff;
+        autoSleptByNightHours = st.autoSleptByNightHours;
+        if (st.targetBacklight >= 0) {
+            hal.setBacklight(st.targetBacklight);
         }
         wasInNightHours = nowNight;
         if (musicActionStatusUntilMonoMs > 0L && nowMonoMs >= musicActionStatusUntilMonoMs) {
@@ -828,17 +821,19 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     public void toggleSleep() {
         sleeping = true;
+        screenOff = true;
         autoSleptByNightHours = false;
-        hal.setBacklight(inNightHours ? cfg.nightHoursBacklight : cfg.nightBrightness);
+        hal.setBacklight(cfg.nightHoursBacklight);
         publishUiSnapshot();
     }
 
     public void wakeFromSleep() {
         sleeping = false;
+        screenOff = false;
         autoSleptByNightHours = false;
         lastInteractionMonoMs = SystemClock.elapsedRealtime();
         // Bedroom safety: dim wake during night hours or dark room (lux <= threshold or NaN)
-        boolean dimWake = inNightHours || Float.isNaN(lastLux) || lastLux <= cfg.nightLuxThreshold;
+        boolean dimWake = inNightHours || (!Float.isNaN(lastLux) && lastLux <= cfg.nightLuxThreshold);
         hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
         publishUiSnapshot();
     }
@@ -1733,6 +1728,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("lux", Float.isNaN(lastLux) ? JSONObject.NULL : lastLux);
                     j.put("cpu_temp_c", Double.isNaN(lastCpuC) ? JSONObject.NULL : lastCpuC);
                     j.put("night_sleep", sleeping);
+                    j.put("screen_off", screenOff);
+                    j.put("backlight", hal.getBacklight());
+                    j.put("sleep_timeout_sec", cfg.sleepTimeoutSec);
+                    j.put("screen_off_timeout_sec", cfg.screenOffTimeoutSec);
                     j.put("night_hours_enabled", cfg.nightHoursEnabled);
                     j.put("night_start", HearthConfig.formatMinute(cfg.nightStartMinute));
                     j.put("night_end", HearthConfig.formatMinute(cfg.nightEndMinute));
@@ -1876,6 +1875,14 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.has("sleepTimeoutSec")) {
                                 int st = patch.optInt("sleepTimeoutSec", cfg.sleepTimeoutSec);
                                 if (st >= 10 && st <= 3600) cfg.sleepTimeoutSec = st;
+                            }
+                            if (patch.has("screenOffTimeoutSec")) {
+                                int so = patch.optInt("screenOffTimeoutSec", cfg.screenOffTimeoutSec);
+                                if (so >= 30 && so <= 7200) cfg.screenOffTimeoutSec = so;
+                            }
+                            if (patch.has("dimBrightness")) {
+                                int db = patch.optInt("dimBrightness", cfg.dimBrightness);
+                                if (db >= 1 && db <= 80) cfg.dimBrightness = db;
                             }
                             if (patch.has("activeBrightness")) {
                                 int ab = patch.optInt("activeBrightness", cfg.activeBrightness);
