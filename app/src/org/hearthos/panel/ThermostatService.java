@@ -16,6 +16,7 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Debug;
 import android.os.Handler;
 import android.os.IBinder;
@@ -397,7 +398,11 @@ public final class ThermostatService extends Service implements SensorEventListe
             if (light != null) {
                 sensorManager.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL);
             }
-            proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+            // Shelly Wall Display Gen 1 (k400_mt6580_32_n / SAWD-0A1XX10EU1) has no wired proximity hardware;
+            // its MediaTek so6212d driver registers a non-functional TYPE_PROXIMITY stub that emits 0 events.
+            proximitySensor = isProximityHardwareSupportedOnBoard()
+                    ? sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY)
+                    : null;
             if (proximitySensor != null && proximitySensor.getMaximumRange() > 0f) {
                 proximityMaxRange = proximitySensor.getMaximumRange();
             }
@@ -600,6 +605,11 @@ public final class ThermostatService extends Service implements SensorEventListe
             svc.otaPendingUntilMonoMs = 0L;
             svc.reportOtaInstallStatus("OTA install failed (" + status + "): " + (msg == null ? "" : msg));
         }
+    }
+
+    private static boolean isProximityHardwareSupportedOnBoard() {
+        String dev = Build.DEVICE == null ? "" : Build.DEVICE.trim().toLowerCase(java.util.Locale.US);
+        return !"k400_mt6580_32_n".equals(dev);
     }
 
     private boolean hasAnyActuatorOrControlFault() {

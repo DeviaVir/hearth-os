@@ -923,16 +923,25 @@ public final class PanelView extends View {
                     "Dim to Time & Temp at 60s · Screen Off at 5m · Tap wakes",
                     COL_TEXT_SUB, false);
 
-            drawGlassToggle(c, setR2Left, "Proximity Peek",
-                    snap.proximityWakeEnabled ? "ON · Day Time+Temp" : "OFF",
-                    snap.proximityWakeEnabled, "sys_prox_toggle".equals(downTarget));
             boolean slDown = "sys_sleep".equals(downTarget);
-            drawPill(c, setR2Right, 26f, slDown ? COL_PILL_WHITE : COL_GLASS, COL_GLASS_RIM, 1f);
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setFakeBoldText(true);
-            pText.setTextSize(25f);
-            pText.setColor(slDown ? COL_PILL_DARK_TEXT : COL_TEXT);
-            c.drawText("Sleep Screen Now", setR2Right.centerX(), setR2Right.centerY() + 8f, pText);
+            if (snap.proximitySensorPresent) {
+                drawGlassToggle(c, setR2Left, "Proximity Peek",
+                        snap.proximityWakeEnabled ? "ON · Day Time+Temp" : "OFF",
+                        snap.proximityWakeEnabled, "sys_prox_toggle".equals(downTarget));
+                drawPill(c, setR2Right, 26f, slDown ? COL_PILL_WHITE : COL_GLASS, COL_GLASS_RIM, 1f);
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setFakeBoldText(true);
+                pText.setTextSize(25f);
+                pText.setColor(slDown ? COL_PILL_DARK_TEXT : COL_TEXT);
+                c.drawText("Sleep Screen Now", setR2Right.centerX(), setR2Right.centerY() + 8f, pText);
+            } else {
+                drawPill(c, setRows[2], 26f, slDown ? COL_PILL_WHITE : COL_GLASS, COL_GLASS_RIM, 1f);
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setFakeBoldText(true);
+                pText.setTextSize(25f);
+                pText.setColor(slDown ? COL_PILL_DARK_TEXT : COL_TEXT);
+                c.drawText("Sleep Screen Now", setRows[2].centerX(), setRows[2].centerY() + 8f, pText);
+            }
         } else if (settingsSubTab == 2) {
             // Sensors: Active Sensor + Internal Diagnostics + Shelly BLU H&T Binding
             ThermostatEngine.Decision dec = snap.decision;
@@ -1393,8 +1402,12 @@ public final class PanelView extends View {
                 if (setR0MidPlus.contains(x, y)) return "sys_ns_plus";
                 if (setR0RightMinus.contains(x, y)) return "sys_ne_minus";
                 if (setR0RightPlus.contains(x, y)) return "sys_ne_plus";
-                if (setR2Left.contains(x, y)) return "sys_prox_toggle";
-                if (setR2Right.contains(x, y)) return "sys_sleep";
+                if (snap.proximitySensorPresent) {
+                    if (setR2Left.contains(x, y)) return "sys_prox_toggle";
+                    if (setR2Right.contains(x, y)) return "sys_sleep";
+                } else {
+                    if (setRows[2].contains(x, y)) return "sys_sleep";
+                }
             } else if (settingsSubTab == 2) {
                 if (setRows[1].contains(x, y) && !snap.bleSensors.isEmpty()) return "ble_row_0";
                 if (setRows[2].contains(x, y)) {
