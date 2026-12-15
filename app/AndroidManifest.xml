@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.hearthos.panel"
-    android:versionCode="604"
-    android:versionName="0.6.4">
+    android:versionCode="605"
+    android:versionName="0.6.5">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="24" />
 
@@ -23,6 +23,7 @@
         android:icon="@drawable/ic_hearth"
         android:theme="@style/HearthTheme"
         android:hardwareAccelerated="true"
+        android:largeHeap="false"
         android:allowBackup="false">
 
         <activity

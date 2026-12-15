@@ -72,6 +72,7 @@ public final class PanelView extends View {
         void onCastPreset(String presetName);
         void onOtaButtonTap();
         void onToggleAutoOta();
+        void onToggleAdbWifi();
         void onRotateApiToken();
         void onOpenWifiSettings();
         void onUserInteraction();
@@ -149,7 +150,8 @@ public final class PanelView extends View {
             Collections.<CastClient.SpeakerInfo>emptyList(),
             "Chill Mix,Focus,Morning", "",
             true, "23:00", "07:09", false,
-            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false, true, true, false, 3);
+            "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false, true, true, false, 3,
+            false, 0, 0, 0, 0);
 
     private int activeTab = 0;        // 0=Climate, 1=Lights, 2=Music, 3=Settings
     private int settingsSubTab = 0;   // 0=Schedule, 1=Sleep, 2=Sensors, 3=System
@@ -256,6 +258,8 @@ public final class PanelView extends View {
     private final RectF setR2Right = new RectF(368, 444, 676, 560);
     private final RectF setOtaLeft = new RectF(44, 176, 476, 292);
     private final RectF setOtaAuto = new RectF(492, 176, 676, 292);
+    private final RectF setSysWifi = new RectF(44, 310, 476, 426);
+    private final RectF setSysAdb = new RectF(492, 310, 676, 426);
     private final RectF setTokenReveal = new RectF(44, 444, 476, 560);
     private final RectF setTokenRotate = new RectF(492, 444, 676, 560);
 
@@ -989,9 +993,19 @@ public final class PanelView extends View {
             drawGlassToggle(c, setOtaAuto, "Auto-OTA", autoSub,
                     snap.otaAutoCheck, "sys_ota_auto".equals(downTarget));
 
-            drawGlassRow(c, setRows[1], "Android Settings & Wi-Fi",
-                    "IP " + snap.localIp + ":8021 · Dev Options · v" + OtaManager.CURRENT_VERSION,
+            String ramPart = snap.memTotalMb > 0
+                    ? String.format(Locale.US, " · %d/%dM free", snap.memAvailableMb, snap.memTotalMb)
+                    : "";
+            drawGlassRow(c, setSysWifi, "Wi-Fi & Android Settings",
+                    "IP " + snap.localIp + ramPart + " · v" + OtaManager.CURRENT_VERSION,
                     COL_TEXT_SUB, "sys_wifi".equals(downTarget));
+            String adbSub = snap.adbWifiEnabled
+                    ? (snap.adbWifiRemainingSec > 0
+                        ? String.format(Locale.US, "ON · %dm", Math.max(1, (snap.adbWifiRemainingSec + 59) / 60))
+                        : "ON :5555")
+                    : "OFF";
+            drawGlassToggle(c, setSysAdb, "ADB Wi-Fi", adbSub,
+                    snap.adbWifiEnabled, "sys_adb".equals(downTarget));
 
             long nowMs = SystemClock.elapsedRealtime();
             boolean revealed = nowMs < tokenRevealUntilMonoMs;
@@ -1390,7 +1404,8 @@ public final class PanelView extends View {
             } else {
                 if (setOtaLeft.contains(x, y)) return "sys_ota";
                 if (setOtaAuto.contains(x, y)) return "sys_ota_auto";
-                if (setRows[1].contains(x, y)) return "sys_wifi";
+                if (setSysWifi.contains(x, y)) return "sys_wifi";
+                if (setSysAdb.contains(x, y)) return "sys_adb";
                 if (setTokenReveal.contains(x, y)) return "sys_token_reveal";
                 if (setTokenRotate.contains(x, y)) return "sys_token_rotate";
             }
@@ -1549,6 +1564,8 @@ public final class PanelView extends View {
             actions.onToggleProximityWake();
         } else if ("sys_wifi".equals(id)) {
             actions.onOpenWifiSettings();
+        } else if ("sys_adb".equals(id)) {
+            actions.onToggleAdbWifi();
         } else if ("sys_ota".equals(id)) {
             actions.onOtaButtonTap();
         } else if ("sys_ota_auto".equals(id)) {

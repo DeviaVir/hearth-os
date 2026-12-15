@@ -51,6 +51,7 @@ public final class LocalApiServer {
         boolean onMediaCommand(JSONObject cmd);
         boolean onHueCommand(JSONObject cmd);
         JSONObject onOtaCommand(JSONObject cmd) throws Exception;
+        JSONObject onAdbCommand(JSONObject cmd) throws Exception;
     }
 
     private final int port;
@@ -130,8 +131,9 @@ public final class LocalApiServer {
         serverSocket.setReuseAddress(true);
         serverSocket.bind(new InetSocketAddress(port));
         pool = new ThreadPoolExecutor(
-                4, 4, 30L, TimeUnit.SECONDS,
+                2, 4, 30L, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<Runnable>(8));
+        pool.allowCoreThreadTimeOut(true);
         running = true;
         acceptThread = new Thread(new Runnable() {
             @Override
@@ -336,6 +338,9 @@ public final class LocalApiServer {
                 } else if ("/api/ota".equals(path)) {
                     JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
                     resp = handler.onOtaCommand(j);
+                } else if ("/api/system/adb".equals(path)) {
+                    JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
+                    resp = handler.onAdbCommand(j);
                 } else {
                     writeHttp(s.getOutputStream(), 404, "application/json", "{\"error\":\"not_found\"}");
                     return;

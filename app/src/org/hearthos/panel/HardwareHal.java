@@ -4,7 +4,11 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * Safety-hardened hardware abstraction layer for Shelly Wall Display Gen 1 (X1 / MT6580).
@@ -22,6 +26,7 @@ public final class HardwareHal {
     public static final String DEFAULT_BACKLIGHT = "/sys/devices/platform/leds-mt65xx/leds/lcd-backlight/brightness";
     public static final String DEFAULT_SHT3X = "/sys/devices/platform/sht3x-user/sht3x_access";
     public static final String DEFAULT_CPU_THERMAL = "/sys/class/thermal/thermal_zone0/temp";
+    public static final String DEFAULT_PROC_MEMINFO = "/proc/meminfo";
 
     private static final double THERMAL_TAU_SEC = 360.0; // ~6 min PCB thermal inertia time constant
 
@@ -29,6 +34,7 @@ public final class HardwareHal {
     private final File backlightPath;
     private final File sht3xPath;
     private final File cpuThermalPath;
+    private final File procMemInfoPath;
 
     private volatile Boolean confirmedRelay0 = null;
     private volatile boolean actuatorFault = false;
@@ -128,7 +134,8 @@ public final class HardwareHal {
     }
 
     public HardwareHal() {
-        this(new File(DEFAULT_RELAY0), new File(DEFAULT_BACKLIGHT), new File(DEFAULT_SHT3X), new File(DEFAULT_CPU_THERMAL));
+        this(new File(DEFAULT_RELAY0), new File(DEFAULT_BACKLIGHT), new File(DEFAULT_SHT3X),
+                new File(DEFAULT_CPU_THERMAL), new File(DEFAULT_PROC_MEMINFO));
     }
 
     public HardwareHal(String sysfsRoot) {
@@ -140,14 +147,20 @@ public final class HardwareHal {
                 new File(sysfsRoot, "sys/devices/platform/leds/red_enable"),
                 new File(sysfsRoot, "sys/devices/platform/leds-mt65xx/leds/lcd-backlight/brightness"),
                 new File(sysfsRoot, "sys/devices/platform/sht3x-user/sht3x_access"),
-                new File(sysfsRoot, "sys/class/thermal/thermal_zone0/temp"));
+                new File(sysfsRoot, "sys/class/thermal/thermal_zone0/temp"),
+                new File(sysfsRoot, "proc/meminfo"));
     }
 
     public HardwareHal(File relay0, File backlight, File sht3x, File cpuThermal) {
+        this(relay0, backlight, sht3x, cpuThermal, new File(DEFAULT_PROC_MEMINFO));
+    }
+
+    public HardwareHal(File relay0, File backlight, File sht3x, File cpuThermal, File procMemInfo) {
         this.relay0Path = relay0;
         this.backlightPath = backlight;
         this.sht3xPath = sht3x;
         this.cpuThermalPath = cpuThermal;
+        this.procMemInfoPath = procMemInfo;
         readRelay0Confirmed();
         readBacklightConfirmed();
     }
@@ -319,6 +332,127 @@ public final class HardwareHal {
             return Math.round(v * 100.0) / 100.0;
         } catch (Exception e) {
             return Double.NaN;
+        }
+    }
+
+    public static final class MemInfo {
+        public final int totalMb;
+        public final int freeMb;
+        public final int availableMb;
+        public final int cachedMb;
+        public final int usedMb;
+
+        public MemInfo(int totalMb, int freeMb, int availableMb, int cachedMb) {
+            this.totalMb = Math.max(0, totalMb);
+            this.freeMb = Math.max(0, freeMb);
+            this.availableMb = Math.max(0, availableMb);
+            this.cachedMb = Math.max(0, cachedMb);
+            this.usedMb = Math.max(0, this.totalMb - this.availableMb);
+        }
+    }
+
+    /** Parse Linux /proc/meminfo into MiB totals (falls back to Free+Buffers+Cached when MemAvailable absent). */
+    public static MemInfo parseMemInfoFile(File memInfoFile) {
+        if (memInfoFile == null || !memInfoFile.exists()) return null;
+        long totalKb = -1L, freeKb = -1L, availKb = -1L, buffersKb = 0L, cachedKb = 0L;
+        try (BufferedReader br = new BufferedReader(new FileReader(memInfoFile))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                int colon = line.indexOf(':');
+                if (colon <= 0) continue;
+                String key = line.substring(0, colon).trim();
+                String rest = line.substring(colon + 1).trim();
+                int sp = rest.indexOf(' ');
+                String numStr = sp > 0 ? rest.substring(0, sp) : rest;
+                long val;
+                try {
+                    val = Long.parseLong(numStr);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                if ("MemTotal".equals(key)) totalKb = val;
+                else if ("MemFree".equals(key)) freeKb = val;
+                else if ("MemAvailable".equals(key)) availKb = val;
+                else if ("Buffers".equals(key)) buffersKb = val;
+                else if ("Cached".equals(key)) cachedKb = val;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        if (totalKb <= 0L) return null;
+        if (freeKb < 0L) freeKb = 0L;
+        if (availKb < 0L) availKb = freeKb + buffersKb + cachedKb;
+        return new MemInfo(
+                (int) Math.round(totalKb / 1024.0),
+                (int) Math.round(freeKb / 1024.0),
+                (int) Math.round(availKb / 1024.0),
+                (int) Math.round((buffersKb + cachedKb) / 1024.0));
+    }
+
+    public MemInfo readMemInfo() {
+        return parseMemInfoFile(procMemInfoPath);
+    }
+
+    /** Strict allowlist validation for Android system property names/values (prevents injection). */
+    public static boolean isValidSysPropToken(String s) {
+        if (s == null || s.isEmpty() || s.length() > 64) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Read an Android system property via /system/bin/getprop (never invokes a shell). */
+    public static String getProp(String key) {
+        if (!isValidSysPropToken(key)) return "";
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/getprop", key).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line = br.readLine();
+                p.waitFor();
+                return line == null ? "" : line.trim();
+            }
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Write an Android system property via /system/bin/setprop (works on Shelly X1 where stock
+     * iptables.rc sets SELinux permissive and /init property_service checks SELinux only).
+     */
+    public static boolean setProp(String key, String value) {
+        if (!isValidSysPropToken(key) || !isValidSysPropToken(value)) return false;
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/setprop", key, value).redirectErrorStream(true).start();
+            int rc = p.waitFor();
+            return rc == 0;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** Probe whether a local TCP port (e.g. adbd 5555) is actively accepting connections. */
+    public static boolean isLocalTcpPortOpen(int port, int timeoutMs) {
+        if (port < 1 || port > 65535) return false;
+        try (Socket sock = new Socket()) {
+            sock.connect(new InetSocketAddress("127.0.0.1", port), Math.max(50, Math.min(2000, timeoutMs)));
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 

@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 604);
-        check("0.6.4".equals(vm.version) && vm.versionCode == 604, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 605);
+        check("0.6.5".equals(vm.version) && vm.versionCode == 605, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 605); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 606); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.4", "9.9.9"), pubKeyHex, 604); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.6.5", "9.9.9"), pubKeyHex, 605); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -504,6 +504,10 @@ public final class HearthJavaTests {
                 return new JSONObject().put("ok", true).put("action", a)
                         .put("current_version", OtaManager.CURRENT_VERSION);
             }
+            public JSONObject onAdbCommand(JSONObject cmd) throws Exception {
+                boolean en = cmd.optBoolean("enabled", false);
+                return new JSONObject().put("ok", true).put("enabled", en).put("port", 5555);
+            }
         });
         api.start();
         try {
@@ -547,9 +551,40 @@ public final class HearthJavaTests {
                     "Authenticated /api/hue group must return 200");
             check(httpPostCode(base + "/api/hue", "{\"action\":\"nope\"}", "Bearer " + cfg.apiToken, "application/json", null) == 409,
                     "Unavailable /api/hue action must return 409");
+            // ADB Wi-Fi endpoint requires Bearer auth + same-origin + JSON
+            check(httpPostCode(base + "/api/system/adb", "{\"enabled\":true}", null, "application/json", null) == 401,
+                    "Unauthenticated POST /api/system/adb must return 401");
+            check(httpPostCode(base + "/api/system/adb", "{\"enabled\":true}", "Bearer " + cfg.apiToken, "application/json", "https://evil.example") == 403,
+                    "Cross-origin POST /api/system/adb must return 403");
+            check(httpPostCode(base + "/api/system/adb", "{\"enabled\":true,\"timeout_sec\":600}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated POST /api/system/adb must return 200");
         } finally {
             api.stop();
         }
+
+        // 8b. HardwareHal /proc/meminfo parser & sysprop token sanitizer (v0.6.5)
+        File mem1 = new File(sysfsRoot, "meminfo_avail");
+        java.nio.file.Files.write(mem1.toPath(),
+                "MemTotal:         972800 kB\nMemFree:          102400 kB\nMemAvailable:     358400 kB\nBuffers:           20480 kB\nCached:           245760 kB\n".getBytes(StandardCharsets.UTF_8));
+        HardwareHal.MemInfo mi1 = HardwareHal.parseMemInfoFile(mem1);
+        check(mi1 != null && mi1.totalMb == 950 && mi1.availableMb == 350 && mi1.usedMb == 600 && mi1.cachedMb == 260,
+                "MemInfo with MemAvailable mismatch");
+        File mem2 = new File(sysfsRoot, "meminfo_legacy");
+        java.nio.file.Files.write(mem2.toPath(),
+                "MemTotal:         972800 kB\nMemFree:          102400 kB\nBuffers:           51200 kB\nCached:           153600 kB\n".getBytes(StandardCharsets.UTF_8));
+        HardwareHal.MemInfo mi2 = HardwareHal.parseMemInfoFile(mem2);
+        check(mi2 != null && mi2.totalMb == 950 && mi2.availableMb == 300 && mi2.usedMb == 650,
+                "Legacy MemInfo fallback mismatch");
+        check(HardwareHal.isValidSysPropToken("service.adb.tcp.port")
+                && HardwareHal.isValidSysPropToken("5555")
+                && HardwareHal.isValidSysPropToken("-1")
+                && HardwareHal.isValidSysPropToken("cloud.shelly.websocket.running"),
+                "Valid sysprop tokens rejected");
+        check(!HardwareHal.isValidSysPropToken("")
+                && !HardwareHal.isValidSysPropToken("5555; rm -rf /")
+                && !HardwareHal.isValidSysPropToken("$(id)")
+                && !HardwareHal.isValidSysPropToken("a b"),
+                "Malicious sysprop tokens must be rejected");
 
         // 9. LIVE MqttLocalClient <-> Python Mock MQTT 3.1.1 TCP Broker (with retained flag!)
         final CountDownLatch cmdLatch = new CountDownLatch(1);

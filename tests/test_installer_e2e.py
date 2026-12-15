@@ -29,7 +29,7 @@ class MockAdbDevice:
         truncate_recv: bool = False,
         require_pubkey_enroll: bool = False,
         app_ready: bool = True,
-        expected_version: str = "0.6.4",
+        expected_version: str = "0.6.5",
         no_sha256sum: bool = False,
         fail_config_probe: bool = False,
         fail_config_copy: bool = False,
@@ -144,13 +144,22 @@ class MockAdbDevice:
             else:
                 probe_path = inner.split("if [ -e ")[1].split(" ]")[0].strip()
                 out = "__HEARTH_EXISTS__\n" if probe_path in self.files else "__HEARTH_ABSENT__\n"
-        elif inner.startswith("cat /data/data/org.hearthos.panel/files/"):
+        elif inner.startswith("cat /data/data/org.hearthos.panel/files/") or inner.startswith("cat /data/local/tmp/hearthos-debloated.list"):
             cat_path = inner.split("cat ", 1)[1].split()[0]
             raw_cfg = self.files.get(cat_path)
             if raw_cfg is not None:
                 out = raw_cfg.decode("utf-8")
             else:
                 rc = 1
+        elif inner.startswith("cat /proc/meminfo"):
+            avail = 420000 if "com.android.email" in self.disabled_pkgs else 280000
+            out = (
+                "MemTotal:         972800 kB\n"
+                "MemFree:          102400 kB\n"
+                f"MemAvailable:     {avail} kB\n"
+                "Buffers:           20480 kB\n"
+                "Cached:           160000 kB\n"
+            )
         elif "UID_GID=" in inner and "config.json" in inner:
             if self.fail_config_copy:
                 rc = 1
@@ -195,10 +204,19 @@ class MockAdbDevice:
             self.installed_pkgs.discard(inner.split()[-1])
             out = "Success\n"
         elif inner.startswith("pm list packages"):
-            pkg = inner.split()[-1]
-            enabled_only = " -e " in inner
-            present = pkg in self.installed_pkgs and (not enabled_only or pkg not in self.disabled_pkgs)
-            out = f"package:{pkg}\n" if present else ""
+            clean = inner.split("2>")[0].strip()
+            parts = clean.split()
+            enabled_only = "-e" in parts
+            if parts[-1] in ("packages", "-e"):
+                pkgs = sorted(
+                    p for p in self.installed_pkgs
+                    if (not enabled_only or p not in self.disabled_pkgs)
+                )
+                out = "".join(f"package:{p}\n" for p in pkgs)
+            else:
+                pkg = parts[-1]
+                present = pkg in self.installed_pkgs and (not enabled_only or pkg not in self.disabled_pkgs)
+                out = f"package:{pkg}\n" if present else ""
         elif "sht3x_access" in inner:
             out = "21.40:46.20\n"
         elif "red_enable" in inner:
@@ -253,7 +271,7 @@ class MockAdbDevice:
                             "ok": True,
                             "ready": bool(self.app_ready and "org.hearthos.panel" not in self.disabled_pkgs),
                             "version": self.expected_version,
-                            "version_code": 604,
+                            "version_code": 605,
                             "control_ticks": 3 if self.app_ready else 1,
                             "last_tick_age_sec": 1,
                             "actuator_fault": not self.app_ready,
@@ -359,7 +377,7 @@ def test_adb_pull_rejects_premature_clse_honors_maxdata_and_enrolls_pubkey_opens
 def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str] = None) -> tuple[Path, str]:
     monkeypatch.setattr("installer.package_bundle.verify_apk_badging", lambda *a, **k: None)
     repo_root = Path(__file__).resolve().parent.parent
-    apk = tmp_path / "hearth-os-panel-v0.6.4.apk"
+    apk = tmp_path / "hearth-os-panel-v0.6.5.apk"
     apk.write_bytes(b"PK\x03\x04mock-apk-data")
     boot = tmp_path / "hearth-boot-patched.img"
     boot.write_bytes(b"PATCHEDBOOT" + b"\x00" * (EXPECTED_BOOT_SIZE - 11))
@@ -368,8 +386,8 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     tarball = tmp_path / "bundle.tar.gz"
     info = package_openclaw_bundle(
         repo_root=repo_root,
-        version="0.6.4",
-        version_code=604,
+        version="0.6.5",
+        version_code=605,
         apk_path=apk,
         boot_img_path=boot,
         out_tarball=tarball,
@@ -380,7 +398,7 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     unpack_dir = tmp_path / "unpacked"
     with tarfile.open(tarball, "r:gz") as tf:
         tf.extractall(unpack_dir, filter="data")
-    return unpack_dir / "hearth-os-v0.6.4-openclaw", info["ota_public_key_hex"]
+    return unpack_dir / "hearth-os-v0.6.5-openclaw", info["ota_public_key_hex"]
 
 
 def test_installer_config_merge_readiness_gate_and_immutable_backup(tmp_path: Path, capsys, monkeypatch):
@@ -460,7 +478,7 @@ def test_installer_refuses_to_disable_stargate_when_app_readiness_fails(tmp_path
     )
     dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=False)
     # Plant a stale boot_healthy marker to prove C3/Mythos H3 is truly fixed!
-    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.6.4:604\n"
+    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.6.5:605\n"
     try:
         with pytest.raises(RuntimeError, match="readiness gate FAILED"):
             install_main([
@@ -645,5 +663,70 @@ def test_installer_quarantined_config_preserves_polarity_and_post_replace_failur
             ])
         assert "org.hearthos.panel" in dev.disabled_pkgs
         assert "cloud.shelly.stargate" not in dev.disabled_pkgs
+    finally:
+        dev.stop()
+
+
+def test_installer_debloat_and_reversible_rollback(tmp_path: Path, capsys, monkeypatch):
+    """v0.6.5: --debloat disables only present bloat packages, never protected packages, reports meminfo,
+    and --rollback re-enables every package tracked in /data/local/tmp/hearthos-debloated.list."""
+    from installer.install import DEBLOAT_CANDIDATE_PACKAGES, PROTECTED_PACKAGES, DEBLOAT_STATE_FILE
+
+    # Invariant: no protected package can ever appear in DEBLOAT_CANDIDATE_PACKAGES
+    assert not (set(DEBLOAT_CANDIDATE_PACKAGES) & set(PROTECTED_PACKAGES))
+
+    bundle_dir, pub_hex = _make_test_bundle(tmp_path, monkeypatch)
+    dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=True)
+    dev.installed_pkgs.update({
+        "android",
+        "com.android.systemui",
+        "com.android.settings",
+        "com.android.bluetooth",
+        "com.android.email",
+        "com.android.calendar",
+        "com.android.deskclock",
+        "com.mediatek.mtklogger",
+    })
+    key_path = tmp_path / "adbkey"
+    bak_dir = tmp_path / "bak-debloat"
+    try:
+        assert install_main([
+            "--host", "127.0.0.1", "--port", str(dev.port),
+            "--key", str(key_path), "--bundle-dir", str(bundle_dir),
+            "--backup-dir", str(bak_dir), "--pubkey-hex", pub_hex,
+            "--debloat", "--apply",
+        ]) == 0
+        res = json.loads(capsys.readouterr().out)
+        assert res["ok"] is True
+        db = res["debloat"]
+        assert set(db["disabled_now"]) == {
+            "com.android.email",
+            "com.android.calendar",
+            "com.android.deskclock",
+            "com.mediatek.mtklogger",
+        }
+        assert db["mem_after"]["available_mb"] > db["mem_before"]["available_mb"]
+        assert DEBLOAT_STATE_FILE in dev.files
+        # Core packages remain enabled
+        for core in ("android", "com.android.systemui", "com.android.settings", "com.android.bluetooth"):
+            assert core not in dev.disabled_pkgs
+
+        # Rollback MUST re-enable all debloated packages and remove state file!
+        assert install_main([
+            "--host", "127.0.0.1", "--port", str(dev.port),
+            "--key", str(key_path), "--backup-dir", str(bak_dir),
+            "--rollback",
+        ]) == 0
+        rb = json.loads(capsys.readouterr().out)
+        assert rb["ok"] is True
+        assert set(rb["rollback"]["restored_debloated_packages"]) == {
+            "com.android.email",
+            "com.android.calendar",
+            "com.android.deskclock",
+            "com.mediatek.mtklogger",
+        }
+        for pkg in ("com.android.email", "com.android.calendar", "com.android.deskclock", "com.mediatek.mtklogger"):
+            assert pkg not in dev.disabled_pkgs
+        assert DEBLOAT_STATE_FILE not in dev.files
     finally:
         dev.stop()

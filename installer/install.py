@@ -62,6 +62,65 @@ PINNED_RELEASE_PUBKEY_HEX = "7cfc03e92ce5981ad88f867e88f1463bf90064123dedce7e1ed
 AUDITED_NON_ENFORCING_LK_SHA256 = frozenset({
     "dd39e116d875ab65c697680102bfac08980008c8d63b11fc47a091d9e06e4381",
 })
+DEBLOAT_STATE_FILE = "/data/local/tmp/hearthos-debloated.list"
+# Strictly curated phone/tablet/MTK bloat packages unused on a dedicated wall display.
+# Verified against Shelly X1 captured logcat (Email, Calendar, DeskClock, Browser, MTK loggers, etc.).
+DEBLOAT_CANDIDATE_PACKAGES = (
+    "com.android.email",
+    "com.android.exchange",
+    "com.android.calendar",
+    "com.android.providers.calendar",
+    "com.android.deskclock",
+    "com.android.browser",
+    "com.mediatek.browser",
+    "com.android.music",
+    "com.android.gallery3d",
+    "com.android.quicksearchbox",
+    "com.android.contacts",
+    "com.android.providers.contacts",
+    "com.android.dialer",
+    "com.android.mms",
+    "com.android.messaging",
+    "com.android.printspooler",
+    "com.android.dreams.basic",
+    "com.android.dreams.phototable",
+    "com.android.wallpaper.livepicker",
+    "com.android.wallpapercropper",
+    "com.android.calllogbackup",
+    "com.android.cellbroadcastreceiver",
+    "com.android.emergency",
+    "com.android.carrierconfig",
+    "com.android.calculator2",
+    "com.android.soundrecorder",
+    "com.android.camera2",
+    "com.mediatek.camera",
+    "com.mediatek.filemanager",
+    "com.mediatek.fmradio",
+    "com.mediatek.mtklogger",
+    "com.mediatek.calendarimporter",
+    "com.mediatek.datatransfer",
+    "com.mediatek.videoplayer",
+    "com.mediatek.voicecommand",
+    "com.mediatek.voiceunlock",
+    "com.android.stk",
+)
+# Hard safety guard: NEVER disable core Android/Wi-Fi/Bluetooth/Settings/Installer/HearthOS packages.
+PROTECTED_PACKAGES = frozenset({
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.bluetooth",
+    "com.android.packageinstaller",
+    "com.android.providers.settings",
+    "com.android.keychain",
+    "com.android.certinstaller",
+    "com.android.inputmethod.latin",
+    "com.android.location.fused",
+    "com.android.webview",
+    HEARTH_PKG,
+    STOCK_STARGATE_PKG,
+})
+DEBLOAT_UNUSED_DAEMONS = ("mdlogger", "emdlogger1", "stp_dump", "mnld")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -828,6 +887,7 @@ def verify_device_health(adb: AdbClient) -> dict:
     _rc3, relay_out = adb.su_shell("cat /sys/devices/platform/leds/red_enable 2>/dev/null || echo UNAVAILABLE")
     _rc4, bl_out = adb.su_shell("cat /sys/devices/platform/leds-mt65xx/leds/lcd-backlight/brightness 2>/dev/null || echo UNAVAILABLE")
     _rc5, uname_out = adb.shell("uname -a")
+    meminfo = _read_device_meminfo(adb)
     app_health = _fetch_app_health(adb, timeout_sec=3.0)
     healthy = rc1 == 0 and (HEARTH_PKG in pkg_out) and _is_health_ready(app_health)
     return {
@@ -838,6 +898,7 @@ def verify_device_health(adb: AdbClient) -> dict:
         "relay0_state": relay_out.strip(),
         "backlight": bl_out.strip(),
         "uname": uname_out.strip(),
+        "meminfo": meminfo,
     }
 
 
@@ -888,14 +949,132 @@ def rollback_device(
         priv_removed = True
     if rc_un != 0 and not priv_removed:
         raise RuntimeError(f"Failed to uninstall HearthOS (rc={rc_un}): {un_out.strip()}")
+    restored_bloat = restore_debloated_packages(adb)
     return {
         "stock_stargate_enabled": True,
         "stock_stargate_launched": True,
         "hearth_uninstalled": True,
         "priv_app_removed": priv_removed,
+        "restored_debloated_packages": restored_bloat,
         "restored_boot_sha256": restored_boot_sha,
         "skipped_identical_boot_flash": skipped_boot_identical,
     }
+
+
+def _parse_proc_meminfo(raw: str) -> dict:
+    vals: Dict[str, int] = {}
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            vals[k.strip()] = int(parts[0])
+        except ValueError:
+            continue
+    if "MemTotal" not in vals or vals["MemTotal"] <= 0:
+        return {}
+    total_kb = vals["MemTotal"]
+    free_kb = vals.get("MemFree", 0)
+    buf_kb = vals.get("Buffers", 0)
+    cached_kb = vals.get("Cached", 0)
+    avail_kb = vals.get("MemAvailable", free_kb + buf_kb + cached_kb)
+    total_mb = round(total_kb / 1024.0)
+    avail_mb = round(avail_kb / 1024.0)
+    return {
+        "total_mb": total_mb,
+        "available_mb": avail_mb,
+        "used_mb": max(0, total_mb - avail_mb),
+        "free_mb": round(free_kb / 1024.0),
+        "cached_mb": round((buf_kb + cached_kb) / 1024.0),
+    }
+
+
+def _read_device_meminfo(adb: AdbClient) -> dict:
+    rc, out = adb.shell("cat /proc/meminfo 2>/dev/null || true")
+    if rc != 0 or not out:
+        return {}
+    return _parse_proc_meminfo(out)
+
+
+def debloat_android_packages(adb: AdbClient) -> dict:
+    """Safely disable unused phone/tablet/MTK bloat packages (100% reversible via --rollback)."""
+    mem_before = _read_device_meminfo(adb)
+    rc_ls, ls_out = adb.shell("pm list packages -e 2>/dev/null || true")
+    enabled_pkgs = set()
+    if rc_ls == 0:
+        for line in ls_out.splitlines():
+            line = line.strip()
+            if line.startswith("package:"):
+                enabled_pkgs.add(line.split("package:", 1)[1].strip())
+
+    # Load any previously disabled packages so state file stays complete & idempotent
+    rc_prev, prev_out = adb.su_shell(f"cat {DEBLOAT_STATE_FILE} 2>/dev/null || true")
+    recorded = [p.strip() for p in prev_out.splitlines() if p.strip()] if rc_prev == 0 else []
+    recorded_set = set(recorded)
+
+    disabled_now: List[str] = []
+    skipped_missing: List[str] = []
+    failed: List[str] = []
+    for pkg in DEBLOAT_CANDIDATE_PACKAGES:
+        if pkg in PROTECTED_PACKAGES:
+            continue
+        if pkg not in enabled_pkgs:
+            skipped_missing.append(pkg)
+            continue
+        rc_d, _ = adb.su_shell(f"pm disable-user --user 0 {pkg} 2>/dev/null")
+        if rc_d == 0:
+            adb.su_shell(f"am force-stop {pkg} 2>/dev/null || true")
+            disabled_now.append(pkg)
+            if pkg not in recorded_set:
+                recorded.append(pkg)
+                recorded_set.add(pkg)
+        else:
+            failed.append(pkg)
+
+    if recorded:
+        payload = ("\n".join(sorted(recorded_set)) + "\n").encode("utf-8")
+        adb.push_bytes(payload, DEBLOAT_STATE_FILE, mode=0o600)
+
+    stopped_daemons: List[str] = []
+    for svc in DEBLOAT_UNUSED_DAEMONS:
+        rc_s, _ = adb.su_shell(f"stop {svc} 2>/dev/null || true")
+        if rc_s == 0:
+            stopped_daemons.append(svc)
+
+    # Drop clean page cache not needed; read live post-debloat meminfo
+    mem_after = _read_device_meminfo(adb)
+    return {
+        "disabled_now": disabled_now,
+        "disabled_count": len(disabled_now),
+        "total_tracked_disabled": len(recorded_set),
+        "skipped_count": len(skipped_missing),
+        "failed": failed,
+        "stopped_daemons": stopped_daemons,
+        "mem_before": mem_before,
+        "mem_after": mem_after,
+    }
+
+
+def restore_debloated_packages(adb: AdbClient) -> List[str]:
+    """Re-enable every package previously disabled by debloat_android_packages()."""
+    rc_prev, prev_out = adb.su_shell(f"cat {DEBLOAT_STATE_FILE} 2>/dev/null || true")
+    if rc_prev != 0 or not prev_out.strip():
+        return []
+    restored: List[str] = []
+    for line in prev_out.splitlines():
+        pkg = line.strip()
+        if not pkg or pkg in PROTECTED_PACKAGES:
+            continue
+        if not all(c.isalnum() or c in "._" for c in pkg):
+            continue
+        rc_e, _ = adb.su_shell(f"pm enable {pkg} 2>/dev/null || true")
+        if rc_e == 0:
+            restored.append(pkg)
+    adb.su_shell(f"rm -f {DEBLOAT_STATE_FILE} 2>/dev/null || true")
+    return restored
 
 
 def install_priv_app(adb: AdbClient, apk_path: Path, run_id: str) -> dict:
@@ -960,6 +1139,7 @@ def main(argv=None) -> int:
     ap.add_argument("--clear-corrupt-lock", action="store_true", help="Explicitly clear config.corrupt.lock during recovery (requires --relay-inverted)")
     ap.add_argument("--restore-kernel", action="store_true", help="With --rollback: restore immutable stock boot.img")
     ap.add_argument("--install-priv-app", action="store_true", help="Also install HearthOS into /system/priv-app/HearthOS for hands-free daily silent OTA updates (requires reboot)")
+    ap.add_argument("--debloat", action="store_true", help="Safely disable unused stock Android/MTK phone/tablet bloat packages to free RAM (reversible via --rollback)")
     ap.add_argument("--reboot", action="store_true", help="Reboot automatically after verified kernel flash or priv-app promotion")
     args = ap.parse_args(argv)
 
@@ -1088,6 +1268,11 @@ def main(argv=None) -> int:
                         result["priv_app"] = install_priv_app(adb, apk_path, run_id)
                     else:
                         result["priv_app"] = {"installed": False}
+
+                    if args.debloat:
+                        result["debloat"] = debloat_android_packages(adb)
+                    else:
+                        result["debloat"] = {"skipped": True}
 
                     if args.reboot and (result.get("kernel_flashed") or result.get("priv_app", {}).get("installed")):
                         try:

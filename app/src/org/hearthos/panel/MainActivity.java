@@ -151,6 +151,7 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onCastPreset(String name) { if (service != null) service.castPreset(name); }
     @Override public void onOtaButtonTap() { if (service != null) service.onOtaButtonTap(); }
     @Override public void onToggleAutoOta() { if (service != null) service.toggleAutoOta(); }
+    @Override public void onToggleAdbWifi() { if (service != null) service.toggleAdbWifi(); }
     @Override public void onRotateApiToken() { if (service != null) service.rotateApiToken(); }
 
     @Override
@@ -160,6 +161,14 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
             startActivity(new Intent(Settings.ACTION_SETTINGS));
         } catch (Exception ignored) {
             try { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); } catch (Exception ignored2) {}
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN && panelView != null) {
+            panelView.destroyDrawingCache();
         }
     }
 

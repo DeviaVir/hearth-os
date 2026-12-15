@@ -12,6 +12,7 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Binder;
+import android.os.Debug;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -125,6 +126,11 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final boolean otaAutoInstall;
         public final boolean otaSilentCapable;
         public final int otaCheckHour;
+        public final boolean adbWifiEnabled;
+        public final int adbWifiRemainingSec;
+        public final int memTotalMb;
+        public final int memAvailableMb;
+        public final int appPssMb;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
@@ -146,7 +152,9 @@ public final class ThermostatService extends Service implements SensorEventListe
                 boolean weekendWorkEnabled, double ecoTargetC, double awayTargetC, double configuredTargetC,
                 double learnedHeatRateCPerHr, boolean earlyStartEnabled, boolean openWindowEnabled,
                 boolean proximityWakeEnabled, boolean proximitySensorPresent,
-                boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour) {
+                boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour,
+                boolean adbWifiEnabled, int adbWifiRemainingSec,
+                int memTotalMb, int memAvailableMb, int appPssMb) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -200,6 +208,11 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.otaAutoInstall = otaAutoInstall;
             this.otaSilentCapable = otaSilentCapable;
             this.otaCheckHour = otaCheckHour;
+            this.adbWifiEnabled = adbWifiEnabled;
+            this.adbWifiRemainingSec = adbWifiRemainingSec;
+            this.memTotalMb = memTotalMb;
+            this.memAvailableMb = memAvailableMb;
+            this.appPssMb = appPssMb;
         }
     }
 
@@ -237,10 +250,16 @@ public final class ThermostatService extends Service implements SensorEventListe
     private final ScheduledExecutorService controlExec = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService opsExec = Executors.newSingleThreadExecutor();
     private final ExecutorService mqttPubExec = Executors.newSingleThreadExecutor();
-    private final ExecutorService netExec = new ThreadPoolExecutor(
-            2, 4, 30L, TimeUnit.SECONDS,
-            new LinkedBlockingQueue<Runnable>(32),
-            new ThreadPoolExecutor.AbortPolicy());
+    private final ThreadPoolExecutor netExec = createNetExecutor();
+
+    private static ThreadPoolExecutor createNetExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 3, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(32),
+                new ThreadPoolExecutor.AbortPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     private final AtomicLong controlTicks = new AtomicLong(0L);
     private final AtomicLong lastGoodTickMonoMs = new AtomicLong(0L);
@@ -290,6 +309,10 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile long lastPlayRequestWallSec = 0L;
     private volatile String musicActionStatus = "";
     private volatile long musicActionStatusUntilMonoMs = 0L;
+    private volatile boolean adbWifiEnabled = false;
+    private volatile long adbWifiUntilMonoMs = 0L;
+    private volatile HardwareHal.MemInfo lastMemInfo = null;
+    private volatile int lastAppPssMb = 0;
 
     @Override
     public void onCreate() {
@@ -431,6 +454,12 @@ public final class ThermostatService extends Service implements SensorEventListe
             @Override
             public void run() {
                 cachedLocalIp = computeLocalIp();
+                refreshMemoryStats();
+                // Restore stock iptables.rc port 80 -> 8021 redirect once per boot if absent
+                if (!"1".equals(HardwareHal.getProp("cloud.shelly.websocket.running"))) {
+                    HardwareHal.setProp("cloud.shelly.websocket.running", "1");
+                }
+                adbWifiEnabled = HardwareHal.isLocalTcpPortOpen(5555, 150);
                 reinitHueClient();
                 reinitMqttClient();
                 reinitCastClient();
@@ -697,7 +726,21 @@ public final class ThermostatService extends Service implements SensorEventListe
         }
 
         if (ticks % 12 == 0) {
-            opsExec.execute(new Runnable() { @Override public void run() { cachedLocalIp = computeLocalIp(); } });
+            opsExec.execute(new Runnable() {
+                @Override public void run() {
+                    cachedLocalIp = computeLocalIp();
+                    refreshMemoryStats();
+                }
+            });
+        }
+
+        if (adbWifiEnabled && adbWifiUntilMonoMs > 0L && nowMonoMs >= adbWifiUntilMonoMs) {
+            adbWifiUntilMonoMs = 0L;
+            opsExec.execute(new Runnable() {
+                @Override public void run() {
+                    applyAdbWifiState(false, 0);
+                }
+            });
         }
 
         long idleSec = (nowMonoMs - lastInteractionMonoMs) / 1000L;
@@ -832,7 +875,12 @@ public final class ThermostatService extends Service implements SensorEventListe
                 cfg.otaAutoCheck,
                 cfg.otaAutoInstall,
                 hasSilentOtaPermission(),
-                cfg.otaCheckHour);
+                cfg.otaCheckHour,
+                adbWifiEnabled,
+                getAdbWifiRemainingSec(),
+                lastMemInfo != null ? lastMemInfo.totalMb : 0,
+                lastMemInfo != null ? lastMemInfo.availableMb : 0,
+                lastAppPssMb);
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
@@ -2050,6 +2098,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("ota_auto_check", cfg.otaAutoCheck);
                     j.put("ota_auto_install", cfg.otaAutoInstall);
                     j.put("ota_check_hour", cfg.otaCheckHour);
+                    j.put("adb_wifi", buildAdbWifiStatusJson(false));
+                    j.put("memory", buildMemoryStatsJson());
                 } catch (Exception ignored) {
                 }
                 return j;
@@ -2638,7 +2688,126 @@ public final class ThermostatService extends Service implements SensorEventListe
 
                 throw new IllegalArgumentException("Unsupported OTA action: " + action);
             }
+
+            @Override
+            public JSONObject onAdbCommand(final JSONObject cmd) throws Exception {
+                final String action = cmd.optString("action", "").trim().toLowerCase(java.util.Locale.US);
+                if ("status".equals(action) || (!cmd.has("enabled") && action.isEmpty())) {
+                    return buildAdbWifiStatusJson(true);
+                }
+                final boolean enable = cmd.has("enabled")
+                        ? cmd.optBoolean("enabled", false)
+                        : ("enable".equals(action) || "on".equals(action));
+                final int timeoutSec = Math.max(60, Math.min(1800, cmd.optInt("timeout_sec", 600)));
+                Future<JSONObject> f = opsExec.submit(new Callable<JSONObject>() {
+                    @Override public JSONObject call() {
+                        return applyAdbWifiState(enable, timeoutSec);
+                    }
+                });
+                return f.get(5, TimeUnit.SECONDS);
+            }
         };
+    }
+
+    public void toggleAdbWifi() {
+        final boolean target = !adbWifiEnabled;
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                applyAdbWifiState(target, 600);
+            }
+        });
+    }
+
+    private int getAdbWifiRemainingSec() {
+        if (!adbWifiEnabled || adbWifiUntilMonoMs <= 0L) return 0;
+        long rem = (adbWifiUntilMonoMs - SystemClock.elapsedRealtime()) / 1000L;
+        return (int) Math.max(0L, rem);
+    }
+
+    private JSONObject applyAdbWifiState(boolean enable, int timeoutSec) {
+        if (enable) {
+            int clampedSec = Math.max(60, Math.min(1800, timeoutSec));
+            HardwareHal.setProp("service.adb.tcp.port", "5555");
+            HardwareHal.setProp("ctl.stop", "adbd");
+            try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+            HardwareHal.setProp("ctl.start", "adbd");
+            boolean listening = false;
+            for (int i = 0; i < 6; i++) {
+                if (HardwareHal.isLocalTcpPortOpen(5555, 200)) {
+                    listening = true;
+                    break;
+                }
+                try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+            }
+            adbWifiEnabled = listening;
+            adbWifiUntilMonoMs = listening ? (SystemClock.elapsedRealtime() + clampedSec * 1000L) : 0L;
+        } else {
+            HardwareHal.setProp("service.adb.tcp.port", "-1");
+            HardwareHal.setProp("ctl.stop", "adbd");
+            try { Thread.sleep(200L); } catch (InterruptedException ignored) {}
+            adbWifiEnabled = HardwareHal.isLocalTcpPortOpen(5555, 150);
+            adbWifiUntilMonoMs = 0L;
+        }
+        publishUiSnapshot();
+        return buildAdbWifiStatusJson(true);
+    }
+
+    private JSONObject buildAdbWifiStatusJson(boolean probeLive) {
+        boolean listening = probeLive ? HardwareHal.isLocalTcpPortOpen(5555, 150) : adbWifiEnabled;
+        if (probeLive) {
+            adbWifiEnabled = listening;
+            if (!listening) adbWifiUntilMonoMs = 0L;
+        }
+        JSONObject a = new JSONObject();
+        try {
+            a.put("ok", true);
+            a.put("enabled", adbWifiEnabled);
+            a.put("listening", listening);
+            a.put("port", 5555);
+            a.put("remaining_sec", getAdbWifiRemainingSec());
+            if (probeLive) {
+                a.put("prop_port", HardwareHal.getProp("service.adb.tcp.port"));
+                a.put("svc_state", HardwareHal.getProp("init.svc.adbd"));
+            }
+        } catch (Exception ignored) {
+        }
+        return a;
+    }
+
+    private void refreshMemoryStats() {
+        HardwareHal.MemInfo mi = hal.readMemInfo();
+        if (mi != null) lastMemInfo = mi;
+        try {
+            Debug.MemoryInfo dmi = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(dmi);
+            lastAppPssMb = Math.max(1, Math.round(dmi.getTotalPss() / 1024.0f));
+        } catch (Throwable ignored) {
+            Runtime rt = Runtime.getRuntime();
+            lastAppPssMb = (int) Math.max(1L, Math.round((rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)));
+        }
+    }
+
+    private JSONObject buildMemoryStatsJson() {
+        HardwareHal.MemInfo mi = hal.readMemInfo();
+        if (mi != null) lastMemInfo = mi;
+        Runtime rt = Runtime.getRuntime();
+        int heapUsedMb = (int) Math.round((rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0));
+        int heapMaxMb = (int) Math.round(rt.maxMemory() / (1024.0 * 1024.0));
+        JSONObject m = new JSONObject();
+        try {
+            if (mi != null) {
+                m.put("total_mb", mi.totalMb);
+                m.put("available_mb", mi.availableMb);
+                m.put("used_mb", mi.usedMb);
+                m.put("free_mb", mi.freeMb);
+                m.put("cached_mb", mi.cachedMb);
+            }
+            m.put("app_pss_mb", lastAppPssMb);
+            m.put("app_heap_used_mb", heapUsedMb);
+            m.put("app_heap_max_mb", heapMaxMb);
+        } catch (Exception ignored) {
+        }
+        return m;
     }
 
     private static String computeLocalIp() {
