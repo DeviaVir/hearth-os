@@ -29,7 +29,7 @@ class MockAdbDevice:
         truncate_recv: bool = False,
         require_pubkey_enroll: bool = False,
         app_ready: bool = True,
-        expected_version: str = "0.6.5",
+        expected_version: str = "0.6.6",
         no_sha256sum: bool = False,
         fail_config_probe: bool = False,
         fail_config_copy: bool = False,
@@ -56,6 +56,10 @@ class MockAdbDevice:
         self.disabled_pkgs: set[str] = set()
         self.boot_writes: int = 0
         self.max_wrte_seen: int = 0
+        self.adbd_is_root: bool = False
+        self.system_rw: bool = False
+        self.root_calls: int = 0
+        self.remount_calls: int = 0
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
@@ -190,6 +194,27 @@ class MockAdbDevice:
                             self.boot_writes += 1
                     else:
                         rc = 1
+        elif inner.startswith("grep ' /system ' /proc/mounts"):
+            mode = "rw" if self.system_rw else "ro"
+            out = f"/dev/block/platform/mtk-msdc.0/11120000.msdc0/by-name/system /system ext4 {mode},seclabel,relatime,data=ordered 0 0\n"
+        elif inner.startswith("test -d /system/priv-app/HearthOS"):
+            out = "PRESENT\n" if "/system/priv-app/HearthOS/HearthOS.apk" in self.files else "ABSENT\n"
+        elif "mkdir -p /system/priv-app/HearthOS" in inner and "cp " in inner:
+            if not self.system_rw:
+                rc = 1
+                out = "cp: Read-only file system\n"
+            else:
+                src = inner.split("cp ", 1)[1].split()[0]
+                if src in self.files:
+                    self.files["/system/priv-app/HearthOS/HearthOS.apk"] = self.files[src]
+                else:
+                    rc = 1
+        elif inner.startswith("rm -rf /system/priv-app/HearthOS"):
+            if not self.system_rw:
+                rc = 1
+                out = "rm: Read-only file system\n"
+            else:
+                self.files.pop("/system/priv-app/HearthOS/HearthOS.apk", None)
         elif inner.startswith("rm -"):
             for f in inner.split()[2:]:
                 self.files.pop(f, None)
@@ -255,6 +280,26 @@ class MockAdbDevice:
                         conn.sendall(pack_msg(WRTE, rid, lid, out))
                         recv_msg(conn)
                         conn.sendall(pack_msg(CLSE, rid, lid))
+                    elif svc == "root:":
+                        self.root_calls += 1
+                        if self.adbd_is_root:
+                            conn.sendall(pack_msg(WRTE, rid, lid, b"adbd is already running as root\n"))
+                            recv_msg(conn)
+                            conn.sendall(pack_msg(CLSE, rid, lid))
+                        else:
+                            self.adbd_is_root = True
+                            conn.sendall(pack_msg(WRTE, rid, lid, b"restarting adbd as root\n"))
+                            return
+                    elif svc == "remount:":
+                        self.remount_calls += 1
+                        if not self.adbd_is_root:
+                            msg = b"Not running as root. Try \"adb root\" first.\n"
+                        else:
+                            self.system_rw = True
+                            msg = b"remount succeeded\n"
+                        conn.sendall(pack_msg(WRTE, rid, lid, msg))
+                        recv_msg(conn)
+                        conn.sendall(pack_msg(CLSE, rid, lid))
                     elif svc == "tcp:8021":
                         sync_streams[rid] = {"kind": "tcp8021", "lid": lid}
                     elif svc == "sync:":
@@ -271,7 +316,7 @@ class MockAdbDevice:
                             "ok": True,
                             "ready": bool(self.app_ready and "org.hearthos.panel" not in self.disabled_pkgs),
                             "version": self.expected_version,
-                            "version_code": 605,
+                            "version_code": 606,
                             "control_ticks": 3 if self.app_ready else 1,
                             "last_tick_age_sec": 1,
                             "actuator_fault": not self.app_ready,
@@ -377,7 +422,7 @@ def test_adb_pull_rejects_premature_clse_honors_maxdata_and_enrolls_pubkey_opens
 def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str] = None) -> tuple[Path, str]:
     monkeypatch.setattr("installer.package_bundle.verify_apk_badging", lambda *a, **k: None)
     repo_root = Path(__file__).resolve().parent.parent
-    apk = tmp_path / "hearth-os-panel-v0.6.5.apk"
+    apk = tmp_path / "hearth-os-panel-v0.6.6.apk"
     apk.write_bytes(b"PK\x03\x04mock-apk-data")
     boot = tmp_path / "hearth-boot-patched.img"
     boot.write_bytes(b"PATCHEDBOOT" + b"\x00" * (EXPECTED_BOOT_SIZE - 11))
@@ -386,8 +431,8 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     tarball = tmp_path / "bundle.tar.gz"
     info = package_openclaw_bundle(
         repo_root=repo_root,
-        version="0.6.5",
-        version_code=605,
+        version="0.6.6",
+        version_code=606,
         apk_path=apk,
         boot_img_path=boot,
         out_tarball=tarball,
@@ -398,7 +443,7 @@ def _make_test_bundle(tmp_path: Path, monkeypatch, base_stock_sha: Optional[str]
     unpack_dir = tmp_path / "unpacked"
     with tarfile.open(tarball, "r:gz") as tf:
         tf.extractall(unpack_dir, filter="data")
-    return unpack_dir / "hearth-os-v0.6.5-openclaw", info["ota_public_key_hex"]
+    return unpack_dir / "hearth-os-v0.6.6-openclaw", info["ota_public_key_hex"]
 
 
 def test_installer_config_merge_readiness_gate_and_immutable_backup(tmp_path: Path, capsys, monkeypatch):
@@ -478,7 +523,7 @@ def test_installer_refuses_to_disable_stargate_when_app_readiness_fails(tmp_path
     )
     dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=False)
     # Plant a stale boot_healthy marker to prove C3/Mythos H3 is truly fixed!
-    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.6.5:605\n"
+    dev.files["/data/data/org.hearthos.panel/files/boot_healthy"] = b"0.6.6:606\n"
     try:
         with pytest.raises(RuntimeError, match="readiness gate FAILED"):
             install_main([
@@ -728,5 +773,44 @@ def test_installer_debloat_and_reversible_rollback(tmp_path: Path, capsys, monke
         for pkg in ("com.android.email", "com.android.calendar", "com.android.deskclock", "com.mediatek.mtklogger"):
             assert pkg not in dev.disabled_pkgs
         assert DEBLOAT_STATE_FILE not in dev.files
+    finally:
+        dev.stop()
+
+
+def test_installer_install_priv_app_via_adb_root_remount_and_rollback(tmp_path: Path, capsys, monkeypatch):
+    """v0.6.6: --install-priv-app uses ADB root: + remount: (bypassing Android 7 toybox EBUSY),
+    verifies SHA-1 readback of /system/priv-app/HearthOS/HearthOS.apk, and --rollback removes it."""
+    bundle_dir, pub_hex = _make_test_bundle(tmp_path, monkeypatch)
+    dev = MockAdbDevice(verified_boot_state="orange", flash_locked="0", maxdata=256 * 1024, app_ready=True)
+    key_path = tmp_path / "adbkey"
+    bak_dir = tmp_path / "bak-priv"
+    try:
+        assert install_main([
+            "--host", "127.0.0.1", "--port", str(dev.port),
+            "--key", str(key_path), "--bundle-dir", str(bundle_dir),
+            "--backup-dir", str(bak_dir), "--pubkey-hex", pub_hex,
+            "--install-priv-app", "--apply",
+        ]) == 0
+        res = json.loads(capsys.readouterr().out)
+        assert res["ok"] is True
+        assert res["priv_app"]["installed"] is True
+        assert dev.root_calls == 1
+        assert dev.remount_calls == 1
+        assert "/system/priv-app/HearthOS/HearthOS.apk" in dev.files
+
+        # Simulate reboot back to ro + non-root adbd, then verify --rollback removes priv-app via root:+remount:
+        dev.adbd_is_root = False
+        dev.system_rw = False
+        assert install_main([
+            "--host", "127.0.0.1", "--port", str(dev.port),
+            "--key", str(key_path), "--backup-dir", str(bak_dir),
+            "--rollback",
+        ]) == 0
+        rb = json.loads(capsys.readouterr().out)
+        assert rb["ok"] is True
+        assert rb["rollback"]["priv_app_removed"] is True
+        assert "/system/priv-app/HearthOS/HearthOS.apk" not in dev.files
+        assert dev.root_calls == 2
+        assert dev.remount_calls == 2
     finally:
         dev.stop()

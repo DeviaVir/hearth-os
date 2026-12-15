@@ -7,15 +7,27 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Binder;
 import android.os.Debug;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
@@ -221,6 +233,9 @@ public final class ThermostatService extends Service implements SensorEventListe
     }
 
     private final IBinder binder = new LocalBinder();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private WindowManager overlayWindowManager;
+    private View returnOverlayView;
     private PowerManager.WakeLock wakeLock;
     private SensorManager sensorManager;
     private Sensor proximitySensor;
@@ -322,10 +337,14 @@ public final class ThermostatService extends Service implements SensorEventListe
         try { new File(getFilesDir(), "boot_healthy").delete(); } catch (Exception ignored) {}
 
         try {
+            Intent homeIntent = new Intent(this, MainActivity.class);
+            homeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent homePi = PendingIntent.getActivity(this, 0, homeIntent, PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.Builder nb = new Notification.Builder(this)
                     .setContentTitle("HearthOS Thermostat")
-                    .setContentText("Local heating supervision active (v" + OtaManager.CURRENT_VERSION + ")")
+                    .setContentText("Tap to return to HearthOS panel (v" + OtaManager.CURRENT_VERSION + ")")
                     .setSmallIcon(android.R.drawable.ic_menu_compass)
+                    .setContentIntent(homePi)
                     .setOngoing(true);
             startForeground(NOTIF_ID, nb.build());
         } catch (Exception ignored) {
@@ -460,6 +479,10 @@ public final class ThermostatService extends Service implements SensorEventListe
                     HardwareHal.setProp("cloud.shelly.websocket.running", "1");
                 }
                 adbWifiEnabled = HardwareHal.isLocalTcpPortOpen(5555, 150);
+                if (adbWifiEnabled && adbWifiUntilMonoMs <= 0L) {
+                    // Ensure an already-open adbd surviving an app restart/upgrade still auto-closes after 10m
+                    adbWifiUntilMonoMs = SystemClock.elapsedRealtime() + 600_000L;
+                }
                 reinitHueClient();
                 reinitMqttClient();
                 reinitCastClient();
@@ -1267,7 +1290,98 @@ public final class ThermostatService extends Service implements SensorEventListe
         panelForeground = fg;
         if (fg) {
             lastInteractionMonoMs = SystemClock.elapsedRealtime();
+            hideReturnOverlay();
+        } else if (!stopped) {
+            showReturnOverlay();
         }
+    }
+
+    public void returnToPanel() {
+        hideReturnOverlay();
+        try {
+            Intent homeIntent = new Intent(this, MainActivity.class);
+            homeIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(homeIntent);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void showReturnOverlay() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (stopped || panelForeground || returnOverlayView != null) return;
+                try {
+                    WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                    if (wm == null) return;
+                    overlayWindowManager = wm;
+
+                    TextView pill = new TextView(ThermostatService.this);
+                    pill.setText("← HearthOS");
+                    pill.setTextColor(Color.parseColor("#F5F7FA"));
+                    pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+                    pill.setTypeface(Typeface.DEFAULT_BOLD);
+                    pill.setGravity(Gravity.CENTER);
+                    pill.setPadding(34, 20, 34, 20);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(Color.parseColor("#EB141A24"));
+                    bg.setCornerRadius(44f);
+                    bg.setStroke(3, Color.parseColor("#FF8C2B"));
+                    pill.setBackground(bg);
+                    pill.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            returnToPanel();
+                        }
+                    });
+
+                    int winType = Settings.canDrawOverlays(ThermostatService.this)
+                            ? WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
+                            : WindowManager.LayoutParams.TYPE_TOAST;
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            winType,
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT);
+                    lp.gravity = Gravity.BOTTOM | Gravity.END;
+                    lp.x = 24;
+                    lp.y = 24;
+                    try {
+                        wm.addView(pill, lp);
+                    } catch (Exception firstErr) {
+                        if (winType != WindowManager.LayoutParams.TYPE_TOAST) {
+                            lp.type = WindowManager.LayoutParams.TYPE_TOAST;
+                            wm.addView(pill, lp);
+                        } else {
+                            throw firstErr;
+                        }
+                    }
+                    returnOverlayView = pill;
+                } catch (Throwable ignored) {
+                    returnOverlayView = null;
+                }
+            }
+        });
+    }
+
+    private void hideReturnOverlay() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                View v = returnOverlayView;
+                returnOverlayView = null;
+                if (v != null && overlayWindowManager != null) {
+                    try { overlayWindowManager.removeView(v); } catch (Throwable ignored) {}
+                }
+            }
+        });
     }
 
     public void rotateApiToken() {
@@ -2269,6 +2383,9 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.optBoolean("wake", false)) {
                                 wakeFromSleep();
                             }
+                            if (patch.optBoolean("return_home", false)) {
+                                returnToPanel();
+                            }
                             if (patch.has("otaManifestUrl")) {
                                 String mu = patch.optString("otaManifestUrl", "").trim();
                                 if (!mu.isEmpty() && mu.length() <= 512) {
@@ -2851,6 +2968,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     @Override
     public void onDestroy() {
         stopped = true;
+        hideReturnOverlay();
         if (activeInstance == this) activeInstance = null;
         if (sensorManager != null) sensorManager.unregisterListener(this);
         if (bleScanner != null) bleScanner.stop();

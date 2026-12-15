@@ -794,6 +794,7 @@ def install_app_and_debloat(
 
         rc_g1, _ = adb.su_shell(f"pm grant {HEARTH_PKG} android.permission.ACCESS_COARSE_LOCATION")
         rc_g2, _ = adb.su_shell(f"pm grant {HEARTH_PKG} android.permission.ACCESS_FINE_LOCATION")
+        adb.su_shell(f"appops set {HEARTH_PKG} SYSTEM_ALERT_WINDOW allow 2>/dev/null || true")
         adb.su_shell("settings put secure location_mode 1 || true")
         adb.su_shell("svc bluetooth enable || true")
         adb.su_shell("if [ -w /proc/net/wlan/setCAM ]; then echo 'AIS 1' > /proc/net/wlan/setCAM; fi")
@@ -941,8 +942,9 @@ def rollback_device(
     priv_removed = False
     rc_priv_chk, priv_out = adb.su_shell("test -d /system/priv-app/HearthOS && echo PRESENT || echo ABSENT")
     if "PRESENT" in priv_out:
+        _ensure_system_rw(adb)
         rc_rm, rm_out = adb.su_shell(
-            "mount -o remount,rw /system && rm -rf /system/priv-app/HearthOS && sync && mount -o remount,ro /system"
+            "rm -rf /system/priv-app/HearthOS && sync && (mount -o remount,ro /system 2>/dev/null || true)"
         )
         if rc_rm != 0:
             raise RuntimeError(f"Failed removing /system/priv-app/HearthOS (rc={rc_rm}): {rm_out.strip()}")
@@ -1077,6 +1079,30 @@ def restore_debloated_packages(adb: AdbClient) -> List[str]:
     return restored
 
 
+def _is_system_mounted_rw(adb: AdbClient) -> bool:
+    rc, out = adb.shell("grep ' /system ' /proc/mounts 2>/dev/null || true")
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "/system":
+            opts = parts[3].split(",")
+            if "rw" in opts:
+                return True
+    return False
+
+
+def _ensure_system_rw(adb: AdbClient) -> str:
+    """Remount /system read-write via ADB root: + remount: (bypasses Android 7 toybox mount EBUSY)."""
+    if _is_system_mounted_rw(adb):
+        return "already_rw"
+    adb.adb_root()
+    remount_msg = adb.adb_remount()
+    if not _is_system_mounted_rw(adb):
+        raise RuntimeError(f"adb remount reported {remount_msg!r} but /proc/mounts still shows /system ro")
+    return remount_msg
+
+
 def install_priv_app(adb: AdbClient, apk_path: Path, run_id: str) -> dict:
     """Install verified HearthOS APK into /system/priv-app/HearthOS for silent daily Ed25519 OTA updates."""
     apk_bytes = apk_path.read_bytes()
@@ -1084,21 +1110,22 @@ def install_priv_app(adb: AdbClient, apk_path: Path, run_id: str) -> dict:
     tmp_apk = f"/data/local/tmp/hearth-priv-{run_id}.apk"
     dest_dir = "/system/priv-app/HearthOS"
     dest_apk = f"{dest_dir}/HearthOS.apk"
+    remount_method = _ensure_system_rw(adb)
     adb.push_bytes(apk_bytes, tmp_apk, mode=0o644)
     try:
         rc_h, out_h = adb.su_shell(f"sha1sum {tmp_apk} 2>/dev/null || toybox sha1sum {tmp_apk}")
         actual_tmp = out_h.strip().split()[0].lower() if rc_h == 0 and out_h.strip() else ""
         if actual_tmp != expected_sha1:
             raise RuntimeError(f"Staged priv-app APK SHA-1 mismatch: {actual_tmp} != {expected_sha1}")
+        # Best-effort remount,ro after sync: live Android 7 often returns EBUSY on ro-remount until reboot.
         rc_inst, out_inst = adb.su_shell(
-            f"mount -o remount,rw /system && "
             f"mkdir -p {dest_dir} && "
             f"cp {tmp_apk} {dest_apk}.tmp && "
             f"chown 0:0 {dest_dir} {dest_apk}.tmp && "
             f"chmod 0755 {dest_dir} && chmod 0644 {dest_apk}.tmp && "
             f"mv {dest_apk}.tmp {dest_apk} && "
             f"(restorecon -R {dest_dir} 2>/dev/null || true) && "
-            f"sync && mount -o remount,ro /system"
+            f"sync && (mount -o remount,ro /system 2>/dev/null || true)"
         )
         if rc_inst != 0:
             raise RuntimeError(f"Failed installing /system/priv-app/HearthOS (rc={rc_inst}): {out_inst.strip()}")
@@ -1106,7 +1133,7 @@ def install_priv_app(adb: AdbClient, apk_path: Path, run_id: str) -> dict:
         actual_dest = out_rb.strip().split()[0].lower() if rc_rb == 0 and out_rb.strip() else ""
         if actual_dest != expected_sha1:
             raise RuntimeError(f"Installed priv-app readback SHA-1 mismatch: {actual_dest} != {expected_sha1}")
-        return {"installed": True, "path": dest_apk, "sha1": actual_dest}
+        return {"installed": True, "path": dest_apk, "sha1": actual_dest, "remount": remount_method}
     finally:
         adb.su_shell(f"rm -f {tmp_apk} 2>/dev/null || true")
 

@@ -16,6 +16,7 @@ import os
 import socket
 import struct
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -269,6 +270,72 @@ class AdbClient:
         escaped = command.replace("'", "'\"'\"'")
         # Android 7.0 AOSP /system/xbin/su requires "su 0 sh -c ..." (rejects "su -c" with invalid uid/gid '-c')
         return self.shell(f"su 0 sh -c '{escaped}'", timeout=timeout)
+
+    def service_command(self, service: str, timeout: float = 10.0) -> str:
+        """Execute a raw ADB daemon service (e.g. 'root:', 'remount:') and return its text response."""
+        if self.sock is None:
+            raise RuntimeError("ADB client not connected")
+        prev_to = self.sock.gettimeout()
+        self.sock.settimeout(timeout)
+        try:
+            lid, _rid = self._open_stream(service)
+            out = bytearray()
+            while True:
+                try:
+                    cmd, a0, a1, data = recv_msg(self.sock)
+                except (EOFError, OSError):
+                    break
+                if cmd == WRTE and a1 == lid:
+                    out.extend(data)
+                    try:
+                        self.sock.sendall(pack_msg(OKAY, lid, a0))
+                    except OSError:
+                        break
+                elif cmd == CLSE and a1 == lid:
+                    try:
+                        self.sock.sendall(pack_msg(CLSE, lid, a0))
+                    except OSError:
+                        pass
+                    break
+            return bytes(out).decode("utf-8", errors="replace").strip()
+        finally:
+            if self.sock is not None:
+                try:
+                    self.sock.settimeout(prev_to)
+                except OSError:
+                    pass
+
+    def adb_root(self, reconnect_timeout: float = 12.0) -> str:
+        """Restart adbd as root (ro.debuggable=1) and reconnect after the expected socket drop."""
+        try:
+            resp = self.service_command("root:", timeout=8.0)
+        except (EOFError, OSError):
+            resp = "restarting adbd as root"
+        low = resp.lower()
+        if "already running as root" in low:
+            return resp
+        if "cannot run as root" in low or "production builds" in low:
+            raise RuntimeError(f"adb root refused: {resp}")
+        self.close()
+        deadline = time.monotonic() + max(3.0, reconnect_timeout)
+        time.sleep(1.5)
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            try:
+                self.connect()
+                return resp or "restarted adbd as root"
+            except Exception as e:
+                last_err = e
+                self.close()
+                time.sleep(0.5)
+        raise RuntimeError(f"Failed reconnecting after adb root: {last_err}")
+
+    def adb_remount(self) -> str:
+        """Remount /system read-write via adbd's direct mount(2) syscall (bypasses Android 7 toybox EBUSY)."""
+        resp = self.service_command("remount:", timeout=10.0)
+        if "succeeded" not in resp.lower():
+            raise RuntimeError(f"adb remount failed: {resp!r}")
+        return resp
 
     def push_bytes(self, data: bytes, remote_path: str, mode: int = 0o644) -> None:
         """Push binary bytes to remote_path via native ADB sync: SEND respecting peer_maxdata."""
