@@ -224,7 +224,7 @@ public final class HueBridgeClient {
             String name = o.optJSONObject("metadata") != null
                     ? o.optJSONObject("metadata").optString("name", id) : id;
             boolean active = o.optJSONObject("status") != null
-                    && "static".equals(o.optJSONObject("status").optString("active"));
+                    && !"inactive".equals(o.optJSONObject("status").optString("active", "inactive"));
             String grpRid = o.optJSONObject("group") != null
                     ? o.optJSONObject("group").optString("rid", "") : "";
             nextScenes.add(new SceneState(id, name, active, grpRid));
@@ -370,6 +370,7 @@ public final class HueBridgeClient {
             JSONArray events = new JSONArray(jsonStr);
             List<LightState> nextLights = new ArrayList<>(this.lights);
             List<GroupState> nextGroups = new ArrayList<>(this.groups);
+            List<SceneState> nextScenes = new ArrayList<>(this.scenes);
             boolean changed = false;
             for (int i = 0; i < events.length(); i++) {
                 JSONArray items = events.getJSONObject(i).optJSONArray("data");
@@ -400,12 +401,23 @@ public final class HueBridgeClient {
                                 changed = true;
                             }
                         }
+                    } else if ("scene".equals(type) && item.has("status")) {
+                        String st = item.getJSONObject("status").optString("active", "inactive");
+                        boolean active = !"inactive".equals(st);
+                        for (int k = 0; k < nextScenes.size(); k++) {
+                            SceneState sc = nextScenes.get(k);
+                            if (sc.id.equals(id) && sc.active != active) {
+                                nextScenes.set(k, new SceneState(sc.id, sc.name, active, sc.groupRid));
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
             if (changed) {
                 this.lights = Collections.unmodifiableList(nextLights);
                 this.groups = Collections.unmodifiableList(nextGroups);
+                this.scenes = Collections.unmodifiableList(nextScenes);
                 if (listener != null) {
                     listener.onHueStateUpdated(this.groups, this.lights, this.scenes);
                 }

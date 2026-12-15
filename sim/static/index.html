@@ -29,55 +29,88 @@
     box-shadow: 0 24px 80px rgba(0,0,0,0.85), inset 0 1px 0 rgba(255,255,255,0.08);
   }
   .screen {
-    width: 720px; height: 720px; background: var(--bg); border-radius: 14px;
+    width: 720px; height: 720px; border-radius: 14px;
     overflow: hidden; position: relative; display: flex; flex-direction: column;
-    transition: background 0.35s ease;
+    font-variant-numeric: tabular-nums;
+    background: radial-gradient(circle 330px at 50% 290px, #1d2a3d, #111722 55%, var(--bg));
   }
-  .screen.ambient-idle {
-    background: radial-gradient(circle at 50% 41%, #1d2a3d 0%, #111722 45%, #0b0d12 82%);
+  .screen::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(circle 350px at 50% 290px, #a8460c, #4a1e08 52%, var(--bg));
+    opacity: 0; transition: opacity .42s ease;
   }
-  .screen.ambient-heat {
-    background: radial-gradient(circle at 50% 41%, #a8460c 0%, #4a1e08 42%, #0b0d12 80%);
-  }
-  .screen.night-sleep .ui-main { opacity: 0.05; pointer-events: none; }
+  .screen.ambient-heat[data-tab="thermo"]::before { opacity: .94; }
+  .screen.paused[data-tab="thermo"] { background: radial-gradient(circle 330px at 50% 290px, #12394d, var(--bg)); }
+  .screen.fault[data-tab="thermo"] { background: radial-gradient(circle 330px at 50% 290px, #6b181c, var(--bg)); }
+  .screen.night-sleep .ui-main, .screen.night-sleep::before { display: none; }
   .night-overlay {
     display: none; position: absolute; inset: 0; background: #000;
     flex-direction: column; align-items: center; justify-content: center; z-index: 20; cursor: pointer;
   }
   .screen.night-sleep .night-overlay { display: flex; }
   .night-clock { font-size: 140px; font-weight: 200; color: #c98a4b; letter-spacing: 2px; }
-  .night-temp { font-size: 40px; color: #c98a4b; margin-top: 8px; }
-  .ui-main { flex: 1; display: flex; flex-direction: column; }
+  .night-temp { font-size: 46px; font-weight: 300; color: #c98a4b; text-align: center; }
+  .night-temp::before { content: ""; display: block; width: 156px; margin: 18px auto 24px; height: 1px; background: #6e5034; }
+  .night-temp.heating::after, .temp-rh::before {
+    content: ""; display: inline-block; vertical-align: middle; width: 8px; height: 8px;
+    background: currentColor; border-radius: 50%; margin: 0 10px 3px;
+  }
+  .ui-main { position: relative; flex: 1; display: flex; flex-direction: column; }
   .topbar {
-    height: 82px; padding: 0 32px; display: flex; align-items: center; justify-content: space-between;
+    height: 88px; padding: 0 32px 0 36px; display: flex; align-items: center; justify-content: space-between;
   }
   .hdr-left { font-size: 26px; font-weight: 700; color: var(--text); }
-  .hdr-clock { font-size: 24px; font-weight: 600; color: var(--text); }
+  .hdr-clock { position: absolute; left: 50%; transform: translateX(-50%); font-size: 24px; font-weight: 600; color: var(--text); }
   .hdr-bulb {
     width: 48px; height: 48px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
     cursor: pointer; color: var(--sub); background: transparent; border: none;
   }
   .hdr-bulb.on { background: rgba(255,166,64,0.18); color: var(--amber); }
   .view { flex: 1; display: none; flex-direction: column; padding: 8px 40px 24px; justify-content: space-between; }
-  .view.active { display: flex; }
-  .dial-stage {
-    flex: 1; display: flex; align-items: center; justify-content: space-between; padding: 0 12px;
-  }
+  @keyframes enter { from { opacity: 0; transform: translateY(10px); } }
+  .view.active { display: flex; animation: enter .18s cubic-bezier(.22,.61,.36,1); }
+  #view-thermo { padding: 0 56px 38px; }
+  .dial-stage { flex: 1; display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
   .circle-btn {
-    width: 84px; height: 84px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.22);
-    background: rgba(255,255,255,0.12); color: var(--text); font-size: 42px; cursor: pointer;
+    width: 88px; height: 88px; border-radius: 50%; border: 1.5px solid #ffffff38;
+    background: #ffffff19; color: var(--text); font-size: 46px; cursor: pointer;
     display: flex; align-items: center; justify-content: center;
+    transition: transform .18s, background .15s, color .15s;
   }
-  .circle-btn:active { background: var(--pill); color: var(--pill-fg); }
-  .dial-wrap { position: relative; width: 324px; height: 324px; display: flex; align-items: center; justify-content: center; }
-  .dial-wrap svg { position: absolute; inset: 0; }
-  .dial-center { position: relative; text-align: center; }
-  .temp-big { font-size: 96px; font-weight: 300; line-height: 1; letter-spacing: -2px; }
-  .temp-status { font-size: 19px; font-weight: 600; margin-top: 12px; color: var(--sub); letter-spacing: 0.4px; }
-  .screen.ambient-heat .temp-status { color: #ffb53d; }
-  .temp-rh { font-size: 19px; color: var(--sub); margin-top: 6px; }
+  .circle-btn:active { background: var(--pill); color: var(--pill-fg); transform: scale(.93); }
+  .dial-wrap {
+    position: relative; width: 380px; height: 380px; touch-action: none;
+    --accent: #9fb4ce; --track: #263142; --weight: 8px;
+  }
+  .ambient-heat .dial-wrap { --accent: #ffb53d; --track: #472613; --weight: 11px; }
+  .paused .dial-wrap { --accent: #63c9f0; }
+  .fault .dial-wrap { --accent: #ff6b66; --track: #4d1e22; }
+  .dial-wrap svg { position: absolute; inset: 0; overflow: visible; color: var(--accent); transition: color .35s; }
+  .dial-stroke { stroke-width: var(--weight); transition: stroke-width .35s, stroke .35s; }
+  .sweep { stroke-dasharray: var(--sweep,64) 101; transition: stroke-dasharray .26s ease-out; }
+  #dial-arc { stroke: currentColor; }
+  #dial-warm { opacity: 0; transition: opacity .35s; }
+  .ambient-heat #dial-warm { opacity: 1; }
+  #dial-knob { transform-origin: 190px 190px; transform: rotate(var(--angle, 172.8deg)); transition: transform .26s ease-out; }
+  .dragging #dial-knob, .dragging .sweep { transition: none; }
+  .dragging #dial-knob circle:last-child { r: 13px; }
+  .dial-center { position: absolute; width: 100%; top: 114px; text-align: center; pointer-events: none; }
+  .temp-big { font-size: 104px; font-weight: 300; line-height: 1; letter-spacing: -3px; }
+  .temp-status {
+    display: inline-flex; height: 36px; align-items: center; padding: 0 12px; margin-top: 3px;
+    font-size: 18px; font-weight: 600; color: var(--sub); background: #08090e66;
+    border-radius: 22px; border: 1px solid #ffffff24;
+  }
+  .ambient-heat .temp-status, .paused .temp-status, .fault .temp-status { color: var(--accent); }
+  .ambient-heat .temp-status::before {
+    content: ""; width: 13px; height: 18px; background: var(--heat-orange); margin-right: 9px;
+    border-radius: 2px 75% 55% 65%; transform: rotate(15deg);
+  }
+  .temp-rh { font-size: 19px; margin: 10px 18px 0 0; }
+  #preview { position: absolute; left: 50%; transform: translateX(-50%); bottom: 28px;
+    border-radius: 28px; background: var(--pill); color: var(--pill-fg); font: 600 26px/48px sans-serif; padding: 0 22px; }
   .capsule {
-    height: 64px; padding: 5px; border-radius: 32px; background: var(--glass);
+    height: 68px; padding: 4px; border-radius: 34px; background: #1a212c;
     border: 1px solid var(--rim); display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
   }
   .cap-btn {
@@ -85,6 +118,14 @@
     font-size: 20px; font-weight: 500; cursor: pointer;
   }
   .cap-btn.active { background: var(--pill); color: var(--pill-fg); font-weight: 700; }
+  #view-thermo .capsule { position: relative; isolation: isolate; gap: 0; }
+  #view-thermo .capsule::before {
+    content: ""; position: absolute; inset: 4px auto 4px 5px; width: calc(25% - 8px);
+    border-radius: 32px; background: var(--pill); z-index: -1;
+    transform: translateX(calc(var(--choice, 0) * (100% + 6px)));
+    opacity: var(--selected, 1); transition: transform .26s cubic-bezier(.2,.8,.2,1), opacity .15s;
+  }
+  #view-thermo .cap-btn.active { background: transparent; }
   .tile-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; flex: 1; padding: 12px 0 20px; }
   .light-card {
     border-radius: 26px; background: var(--glass-soft); border: 1px solid var(--rim);
@@ -95,21 +136,31 @@
     width: 58px; height: 58px; border-radius: 50%; background: var(--glass); color: var(--muted);
     display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
   }
-  .light-card.on .pwr-dot { background: rgba(255,166,64,0.25); color: var(--amber); }
+  .light-card.on .pwr-dot { background: rgba(255,166,64,0.25); color: var(--amber); box-shadow: 0 0 24px #ff98282a; }
   .light-body { flex: 1; display: flex; flex-direction: column; gap: 8px; }
   .tile-title { font-size: 20px; font-weight: 600; }
   .tile-sub { font-size: 16px; color: var(--sub); }
   .light-card.on .tile-sub { color: var(--amber); }
   input[type=range] { width: 100%; accent-color: var(--amber); }
   .tabs {
-    height: 112px; border-top: 1px solid rgba(255,255,255,0.12);
+    height: 122px; border-top: 1px solid #1e2532; position: relative; background: var(--bg);
     display: grid; grid-template-columns: repeat(4, 1fr);
+  }
+  .tabs::before {
+    content: ""; position: absolute; top: 6px; left: 72px; width: 36px; height: 4px;
+    background: var(--pill); border-radius: 4px; box-shadow: 0 0 10px #aed5ff88;
+    transform: translateX(var(--nav,0px)); transition: transform .26s cubic-bezier(.2,.8,.2,1);
   }
   .tab {
     background: transparent; border: none; color: var(--muted); font-size: 18px; font-weight: 500;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; cursor: pointer;
   }
   .tab.active { color: var(--text); font-weight: 700; }
+  #view-music.playing #cast-pp { box-shadow: 0 0 44px #b7a2ff66; }
+  .light-card.on .pwr-dot svg { filter: drop-shadow(0 0 5px #ff9828aa); }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before { transition: none !important; animation: none !important; }
+  }
   .sim-panel {
     width: 370px; background: #0f131b; border-radius: 18px; padding: 20px;
     border: 1px solid rgba(255,255,255,0.08); display: flex; flex-direction: column; gap: 14px;
@@ -126,7 +177,7 @@
 </head>
 <body>
   <div class="bezel">
-    <div id="screen" class="screen ambient-idle">
+    <div id="screen" class="screen ambient-idle" data-tab="thermo">
       <div class="night-overlay" onclick="wakeScreen()">
         <div id="night-clock" class="night-clock">10:57</div>
         <div id="night-temp" class="night-temp">20.5° · AT TARGET</div>
@@ -145,10 +196,30 @@
           <div class="dial-stage">
             <button class="circle-btn" onclick="deltaTarget(-0.5)">−</button>
             <div class="dial-wrap">
-              <svg viewBox="0 0 324 324">
-                <path d="M 60 264 A 144 144 0 1 1 264 264" fill="none" stroke="rgba(255,255,255,0.15)" stroke-width="10" stroke-linecap="round"/>
-                <path id="dial-arc" d="M 60 264 A 144 144 0 0 1 224 36" fill="none" stroke="#9fb4ce" stroke-width="10" stroke-linecap="round"/>
+              <svg viewBox="0 0 380 380" fill="none" stroke-linecap="round" aria-hidden="true">
+                <defs>
+                  <linearGradient id="amber" gradientUnits="userSpaceOnUse" x1="38" y1="342" x2="342" y2="38">
+                    <stop stop-color="#ff7a1a"/><stop offset=".55" stop-color="#ffb53d"/><stop offset="1" stop-color="#ff7a1a"/>
+                  </linearGradient>
+                  <mask id="lit-ticks">
+                    <path class="sweep" pathLength="100" d="M68.38 311.62 A172 172 0 1 1 311.62 311.62" stroke="white" stroke-width="18"/>
+                  </mask>
+                </defs>
+                <path id="ticks" stroke="#7d8799" stroke-opacity=".4" stroke-width="1.5"/>
+                <path id="active-ticks" stroke="currentColor" stroke-width="1.5" mask="url(#lit-ticks)"/>
+                <path class="dial-stroke" d="M82.52 297.48 A152 152 0 1 1 297.48 297.48" stroke="var(--track)"/>
+                <path class="dial-stroke sweep" id="dial-arc" pathLength="100" d="M82.52 297.48 A152 152 0 1 1 297.48 297.48"/>
+                <g id="dial-warm">
+                  <path class="sweep" pathLength="100" d="M82.52 297.48 A152 152 0 1 1 297.48 297.48" stroke="#ff7a1a" stroke-width="24" opacity=".14"/>
+                  <path class="sweep" pathLength="100" d="M82.52 297.48 A152 152 0 1 1 297.48 297.48" stroke="url(#amber)" stroke-width="11"/>
+                </g>
+                <g id="dial-knob" fill="currentColor">
+                  <circle cx="82.52" cy="297.48" r="22" opacity=".15"/>
+                  <circle cx="82.52" cy="297.48" r="15" opacity=".4"/>
+                  <circle cx="82.52" cy="297.48" r="9" fill="#f5f7fa"/>
+                </g>
               </svg>
+              <output id="preview" hidden></output>
               <div class="dial-center">
                 <div id="cur-temp" class="temp-big">20.5°</div>
                 <div id="temp-meta" class="temp-status">AT TARGET · 21.0°</div>
@@ -170,7 +241,7 @@
           <div id="hue-scenes" class="capsule"></div>
         </div>
 
-        <div id="view-music" class="view">
+        <div id="view-music" class="view playing">
           <div style="text-align:center;margin-top:34px;">
             <div style="font-size:36px;font-weight:700;" id="cast-title">Midnight City</div>
             <div style="font-size:20px;color:var(--sub);margin-top:8px;" id="cast-artist">M83 · YouTube Music</div>
@@ -208,7 +279,7 @@
             <div class="light-card">
               <div class="light-body">
                 <div class="tile-title">Signed OTA</div>
-                <div id="ota-sub" class="tile-sub">v0.6.7 · Ed25519 verified</div>
+                <div id="ota-sub" class="tile-sub">v0.7.0 · Ed25519 verified</div>
               </div>
             </div>
             <div class="light-card">
@@ -275,6 +346,7 @@ let castIdx = 0;
 let castPlaying = true;
 function castToggle() {
   castPlaying = !castPlaying;
+  document.getElementById('view-music').classList.toggle('playing', castPlaying);
   document.getElementById('cast-pp').innerHTML = castPlaying
     ? '<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
     : '<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
@@ -285,7 +357,11 @@ function castSkip(d) {
   document.getElementById('cast-artist').textContent = CAST_TRACKS[castIdx][1];
 }
 function switchTab(name) {
-  for (const t of ['thermo', 'hue', 'music', 'sys']) {
+  if (drag && name !== 'thermo') resetDial();
+  const tabs = ['thermo', 'hue', 'music', 'sys'];
+  document.getElementById('screen').dataset.tab = name;
+  document.querySelector('.tabs').style.setProperty('--nav', tabs.indexOf(name) * 180 + 'px');
+  for (const t of tabs) {
     document.getElementById('view-' + t).classList.toggle('active', t === name);
     document.getElementById('tab-' + t).classList.toggle('active', t === name);
   }
@@ -298,6 +374,64 @@ async function put(url, body, headers={}) {
   const r = await fetch(url, {method:'PUT', headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)});
   return r.json();
 }
+const dial = document.querySelector('.dial-wrap');
+const preview = document.getElementById('preview');
+const graduations = Array.from({length: 101}, (_, i) => {
+  const a = (135 + i * 2.7) * Math.PI / 180;
+  const point = r => [190 + Math.cos(a) * r, 190 + Math.sin(a) * r].join(' ');
+  return 'M' + point(166) + 'L' + point(i % 4 === 0 ? 178 : 172);
+}).join('');
+for (const id of ['ticks', 'active-ticks']) document.getElementById(id).setAttribute('d', graduations);
+
+function setDial(target) {
+  const fraction = Math.min(1, Math.max(0, (target - 5) / 25));
+  dial.style.setProperty('--sweep', fraction * 100);
+  dial.style.setProperty('--angle', fraction * 270 + 'deg');
+}
+
+let drag = null;
+function dialValue(ev) {
+  const rect = dial.getBoundingClientRect();
+  const x = ev.clientX - rect.left - 190, y = ev.clientY - rect.top - 190;
+  const r = Math.hypot(x, y);
+  const a = (Math.atan2(y, x) * 180 / Math.PI + 225) % 360;
+  if (r < 106 || r > 198 || a > 270) return null;
+  return 5 + Math.round(a / 270 * 50) / 2;
+}
+function resetDial() {
+  drag = null;
+  preview.hidden = true;
+  dial.classList.remove('dragging');
+  if (latest) setDial(latest.thermostat.active_target_c);
+}
+dial.onpointerdown = ev => {
+  if (!latest || !ev.isPrimary || ev.button !== 0 || dialValue(ev) === null) return;
+  dial.setPointerCapture(ev.pointerId);
+  drag = {id: ev.pointerId, x: ev.clientX, y: ev.clientY};
+};
+dial.onpointermove = ev => {
+  if (drag?.id !== ev.pointerId) return;
+  const target = dialValue(ev);
+  if (target === null) return resetDial();
+  if (preview.hidden && Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 10) return;
+  dial.classList.add('dragging');
+  preview.hidden = false;
+  preview.textContent = target.toFixed(1) + '°';
+  setDial(target);
+};
+dial.onpointerup = async ev => {
+  if (drag?.id !== ev.pointerId) return;
+  const target = dialValue(ev);
+  const commit = !preview.hidden && target !== null && target !== latest.thermostat.active_target_c;
+  resetDial();
+  if (commit) {
+    setDial(target);
+    render(await post('/api/thermostat/target', {target_c: target}));
+  }
+};
+dial.onlostpointercapture = dial.onpointercancel = ev => {
+  if (drag?.id === ev.pointerId) resetDial();
+};
 async function deltaTarget(d) {
   if (!latest) return;
   const next = Math.round((latest.thermostat.active_target_c + d) * 2) / 2;
@@ -333,23 +467,39 @@ function render(st) {
   const hal = st.hal;
   const cur = th.current_temp_c !== null ? th.current_temp_c.toFixed(1) + '°' : '--.-°';
   const heating = th.state === 'heating';
+  const paused = th.open_window_active;
+  const fault = th.failsafe_active;
+  if (st.night_mode && drag) resetDial();
+  if (!drag) setDial(th.active_target_c);
   document.getElementById('cur-temp').textContent = cur;
-  document.getElementById('temp-meta').textContent = heating
-    ? `HEATING TO ${th.active_target_c.toFixed(1)}°`
-    : `AT TARGET · ${th.active_target_c.toFixed(1)}°`;
+  const target = th.active_target_c.toFixed(1) + '°';
+  document.getElementById('temp-meta').textContent = fault ? 'SENSOR LOST · FAILSAFE'
+    : paused ? 'OPEN WINDOW · PAUSED'
+    : th.state === 'off' ? 'HEATING OFF'
+    : th.state === 'cooling' ? 'COOLING TO ' + target
+    : th.early_start_active ? (heating ? 'PREHEATING TO ' : 'EARLY START · ') + target
+    : heating ? 'HEATING TO ' + target
+    : (th.preset === 'manual' ? 'MANUAL · ' : 'AT TARGET · ') + target;
   const humEl = document.getElementById('temp-rh');
   const h = hal.ambient_humidity_pct;
   humEl.textContent = `${Math.round(h)}% Humidity`;
   humEl.style.color = (h >= 40 && h <= 60) ? '#5cd6a8' : ((h >= 30 && h < 70) ? '#ffa640' : '#ff6b66');
-  document.getElementById('dial-arc').setAttribute('stroke', heating ? '#ff9a2e' : '#9fb4ce');
+  const bar = document.querySelector('#view-thermo .capsule');
+  const idx = ['schedule', 'boost', 'eco', 'away'].indexOf(th.preset);
+  if (idx >= 0) bar.style.setProperty('--choice', idx);
+  bar.style.setProperty('--selected', idx >= 0 ? 1 : 0);
   const scr = document.getElementById('screen');
   scr.classList.toggle('ambient-heat', heating);
+  scr.classList.toggle('paused', paused);
+  scr.classList.toggle('fault', fault);
   scr.classList.toggle('ambient-idle', !heating);
   scr.classList.toggle('night-sleep', st.night_mode);
   for (const p of ['schedule', 'boost', 'eco', 'away']) {
     document.getElementById('p-' + p).classList.toggle('active', th.preset === p);
   }
-  document.getElementById('night-temp').textContent = `${cur} · ${heating ? 'HEATING' : 'AT TARGET'}`;
+  const night = document.getElementById('night-temp');
+  night.classList.toggle('heating', heating);
+  night.textContent = fault ? cur + ' · FAILSAFE' : paused ? cur + ' · PAUSED' : cur;
   document.getElementById('relay-sub').textContent = `${hal.relay0_on ? 'ON' : 'OFF'} · red_enable=${hal.relay0_on ? 1 : 0}`;
   document.getElementById('ha-sub').textContent = `${st.mqtt.discovery_count} HA entities published`;
 

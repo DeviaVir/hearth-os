@@ -144,6 +144,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final int memTotalMb;
         public final int memAvailableMb;
         public final int appPssMb;
+        public final boolean maintenanceSafeOff;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
@@ -167,7 +168,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 boolean proximityWakeEnabled, boolean proximitySensorPresent,
                 boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour,
                 boolean adbWifiEnabled, int adbWifiRemainingSec,
-                int memTotalMb, int memAvailableMb, int appPssMb) {
+                int memTotalMb, int memAvailableMb, int appPssMb, boolean maintenanceSafeOff) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -226,6 +227,7 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.memTotalMb = memTotalMb;
             this.memAvailableMb = memAvailableMb;
             this.appPssMb = appPssMb;
+            this.maintenanceSafeOff = maintenanceSafeOff;
         }
     }
 
@@ -296,6 +298,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile double lastShtRaw = Double.NaN;
     private volatile double lastShtComp = Double.NaN;
     private volatile double lastHumidity = Double.NaN;
+    private volatile long lastBleHumidityMonoSec = 0L;
     private volatile float lastLux = Float.NaN;
     private volatile double lastCpuC = Double.NaN;
     private volatile String cachedLocalIp = "127.0.0.1";
@@ -425,6 +428,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (thermostat.updateSensor(ThermostatEngine.SRC_BLE, sensor.temperatureC,
                                     sensor.lastSeenMonoSec, monotonicSec(), "ble:" + sensor.mac)) {
                                 lastHumidity = sensor.humidityPct;
+                                lastBleHumidityMonoSec = sensor.lastSeenMonoSec;
                                 runControlTickGuarded();
                             }
                         }
@@ -670,8 +674,14 @@ public final class ThermostatService extends Service implements SensorEventListe
         lastCpuC = Double.isNaN(cpu) ? Double.NaN : cpu;
 
         final ThermostatEngine.Decision dec = thermostat.evaluateAt(nowMono);
-        if (sht != null && !ThermostatEngine.SRC_BLE.equals(dec.activeSensor)) {
-            lastHumidity = sht.humidityPct;
+        if (dec.currentTempC == null) {
+            lastHumidity = Double.NaN;
+        } else if (ThermostatEngine.SRC_BLE.equals(dec.activeSensor)) {
+            if (lastBleHumidityMonoSec <= 0L || (nowMono - lastBleHumidityMonoSec) > cfg.bleSensorTimeoutSec) {
+                lastHumidity = sht != null ? sht.humidityPct : Double.NaN;
+            }
+        } else {
+            lastHumidity = sht != null ? sht.humidityPct : Double.NaN;
         }
 
         // H1: Retry persisting overtemp/cooldown state without queuing unbounded opsExec work!
@@ -913,7 +923,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 getAdbWifiRemainingSec(),
                 lastMemInfo != null ? lastMemInfo.totalMb : 0,
                 lastMemInfo != null ? lastMemInfo.availableMb : 0,
-                lastAppPssMb);
+                lastAppPssMb,
+                maintenanceSafeOff);
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
