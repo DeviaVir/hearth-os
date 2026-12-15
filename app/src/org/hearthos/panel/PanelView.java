@@ -989,8 +989,8 @@ public final class PanelView extends View {
             drawGlassToggle(c, setOtaAuto, "Auto-OTA", autoSub,
                     snap.otaAutoCheck, "sys_ota_auto".equals(downTarget));
 
-            drawGlassRow(c, setRows[1], "Wi-Fi & Local API",
-                    "IP " + snap.localIp + ":8021 · HearthOS v" + OtaManager.CURRENT_VERSION,
+            drawGlassRow(c, setRows[1], "Android Settings & Wi-Fi",
+                    "IP " + snap.localIp + ":8021 · Dev Options · v" + OtaManager.CURRENT_VERSION,
                     COL_TEXT_SUB, "sys_wifi".equals(downTarget));
 
             long nowMs = SystemClock.elapsedRealtime();

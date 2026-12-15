@@ -28,11 +28,13 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     private PanelView panelView;
     private ThermostatService service;
     private boolean bindRequested = false;
+    private boolean isResumed = false;
 
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((ThermostatService.LocalBinder) binder).getService();
+            service.setPanelForeground(isResumed);
             service.setUiListener(MainActivity.this);
         }
 
@@ -71,6 +73,20 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
         if (requestCode == REQ_LOCATION_PERM && service != null) {
             service.restartBleScan();
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        isResumed = true;
+        if (service != null) service.setPanelForeground(true);
+    }
+
+    @Override
+    protected void onPause() {
+        isResumed = false;
+        if (service != null) service.setPanelForeground(false);
+        super.onPause();
     }
 
     @Override
@@ -139,7 +155,12 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
 
     @Override
     public void onOpenWifiSettings() {
-        try { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); } catch (Exception ignored) {}
+        if (service != null) service.setPanelForeground(false);
+        try {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        } catch (Exception ignored) {
+            try { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); } catch (Exception ignored2) {}
+        }
     }
 
     @Override

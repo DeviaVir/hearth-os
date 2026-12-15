@@ -267,6 +267,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile boolean sleeping = false;
     private volatile boolean screenOff = false;
     private volatile boolean autoSleptByNightHours = false;
+    private volatile boolean panelForeground = true;
     private volatile boolean inNightHours = false;
     private volatile boolean wasInNightHours = false;
     private volatile boolean healthConfirmed = false;
@@ -708,16 +709,21 @@ public final class ThermostatService extends Service implements SensorEventListe
         if (nowNight) {
             proximityPeekUntilMonoMs = 0L;
         }
-        boolean proxPeekActive = !nowNight && cfg.proximityWakeEnabled && nowMonoMs < proximityPeekUntilMonoMs;
-        HearthConfig.SleepTransition st = HearthConfig.evaluateScreenSleep(
-                nowNight, wasInNightHours, sleeping, screenOff, autoSleptByNightHours,
-                idleSec, cfg.sleepTimeoutSec, cfg.screenOffTimeoutSec,
-                cfg.nightHoursBacklight, cfg.dimBrightness, proxPeekActive);
-        sleeping = st.sleeping;
-        screenOff = st.screenOff;
-        autoSleptByNightHours = st.autoSleptByNightHours;
-        if (st.targetBacklight >= 0) {
-            hal.setBacklight(st.targetBacklight);
+        if (!panelForeground) {
+            // Never blank backlight while user is in external Android Settings / Developer Options / Installer
+            lastInteractionMonoMs = nowMonoMs;
+        } else {
+            boolean proxPeekActive = !nowNight && cfg.proximityWakeEnabled && nowMonoMs < proximityPeekUntilMonoMs;
+            HearthConfig.SleepTransition st = HearthConfig.evaluateScreenSleep(
+                    nowNight, wasInNightHours, sleeping, screenOff, autoSleptByNightHours,
+                    idleSec, cfg.sleepTimeoutSec, cfg.screenOffTimeoutSec,
+                    cfg.nightHoursBacklight, cfg.dimBrightness, proxPeekActive);
+            sleeping = st.sleeping;
+            screenOff = st.screenOff;
+            autoSleptByNightHours = st.autoSleptByNightHours;
+            if (st.targetBacklight >= 0) {
+                hal.setBacklight(st.targetBacklight);
+            }
         }
         wasInNightHours = nowNight;
 
@@ -1207,6 +1213,13 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     public void recordInteraction() {
         lastInteractionMonoMs = SystemClock.elapsedRealtime();
+    }
+
+    public void setPanelForeground(boolean fg) {
+        panelForeground = fg;
+        if (fg) {
+            lastInteractionMonoMs = SystemClock.elapsedRealtime();
+        }
     }
 
     public void rotateApiToken() {
@@ -2202,6 +2215,9 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.has("otaCheckHour")) {
                                 int oh = patch.optInt("otaCheckHour", cfg.otaCheckHour);
                                 if (oh >= 0 && oh <= 23) cfg.otaCheckHour = oh;
+                            }
+                            if (patch.optBoolean("wake", false)) {
+                                wakeFromSleep();
                             }
                             if (patch.has("otaManifestUrl")) {
                                 String mu = patch.optString("otaManifestUrl", "").trim();
