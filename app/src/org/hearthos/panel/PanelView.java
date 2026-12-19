@@ -77,6 +77,7 @@ public final class PanelView extends View {
         void onToggleAutoOta();
         void onToggleAdbWifi();
         void onToggleMediaTabMode();
+        void onCycleCamera();
         void onToggleCameraCropMode();
         void onRefreshCamera();
         void onDismissCameraRing();
@@ -142,7 +143,7 @@ public final class PanelView extends View {
     private String workLabel, fallbackLabel, earlyLabel, sensorTitle, sensorDetail;
     private String bleTitle, bleDetail, bleSecondTitle, bleSecondDetail;
     private String autoLabel, wifiDetail, adbLabel, mediaModeLabel;
-    private String camStatusLabel = "Idle", camHintLabel = "", camCropLabel = "Frame: Fill";
+    private String camHeaderLabel = "Doorbell", camStatusLabel = "Idle", camHintLabel = "", camCropLabel = "Frame: Fill";
     private Bitmap cameraBitmap;
     private long lastCameraRingSeq = 0L;
     private boolean lastReportedCamVisible = false;
@@ -253,7 +254,7 @@ public final class PanelView extends View {
             true, "23:00", "07:09", false,
             "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false, true, true, false, 3,
             false, 0, 0, 0, 0, false,
-            "audio", "Doorbell", false, "fill", CameraStreamClient.CameraSnapshot.idle(), false, 0L);
+            "audio", "Doorbell", 0, false, "fill", CameraStreamClient.CameraSnapshot.idle(), false, 0L);
 
     private int activeTab = 0;        // 0=Climate, 1=Lights, 2=Music, 3=Settings
     private int settingsSubTab = 0;   // 0=Schedule, 1=Sleep, 2=Sensors, 3=System
@@ -630,7 +631,8 @@ public final class PanelView extends View {
 
     private boolean cameraChanged(ThermostatService.UiSnapshot old) {
         CameraStreamClient.CameraSnapshot a = old.cameraSnap, b = snap.cameraSnap;
-        return !old.cameraName.equals(snap.cameraName) || old.cameraConfigured != snap.cameraConfigured
+        return !old.cameraName.equals(snap.cameraName) || old.cameraCount != snap.cameraCount
+                || old.cameraConfigured != snap.cameraConfigured
                 || !old.cameraCropMode.equals(snap.cameraCropMode) || old.cameraRingActive != snap.cameraRingActive
                 || !old.localIp.equals(snap.localIp)
                 || a.active != b.active || a.streaming != b.streaming
@@ -666,10 +668,11 @@ public final class PanelView extends View {
     }
 
     private void prepareCamera() {
+        camHeaderLabel = snap.cameraCount > 1 ? snap.cameraName + " ▾" : snap.cameraName;
         camStatusLabel = formatCameraStatus(snap.cameraSnap, snap.cameraRingActive);
         camCropLabel = "fit".equals(snap.cameraCropMode) ? "Frame: Fit" : "Frame: Fill";
         if (!snap.cameraConfigured) {
-            camHintLabel = "Set cameraStreamUrl via http://" + snap.localIp + ":8021 or OpenClaw";
+            camHintLabel = "Discover HA cameras or add URL at http://" + snap.localIp + ":8021";
         } else if (snap.cameraSnap != null && !snap.cameraSnap.lastError.isEmpty()) {
             camHintLabel = snap.cameraSnap.lastError;
         } else if (snap.cameraSnap != null && snap.cameraSnap.streaming) {
@@ -1090,8 +1093,8 @@ public final class PanelView extends View {
                 pText.setTextAlign(Paint.Align.LEFT);
                 pText.setFakeBoldText(true);
                 pText.setTextSize(26f);
-                color(pText, snap.cameraRingActive ? COL_AMBER : COL_TEXT);
-                drawFit(c, snap.cameraName, 232f, 58f, 56f);
+                color(pText, (snap.cameraRingActive || "hdr_cam_switch".equals(downTarget)) ? COL_AMBER : COL_TEXT);
+                drawFit(c, camHeaderLabel, 232f, 58f, 56f);
 
                 pText.setTextAlign(Paint.Align.CENTER);
                 pText.setTextSize(26f);
@@ -2154,6 +2157,7 @@ public final class PanelView extends View {
             if (pageCount > 1 && sceneRects[3].contains(x, y)) return "hue_page";
         } else if (activeTab == 2) {
             if (isCameraMode()) {
+                if (snap.cameraCount > 1 && hdrLeftHit.contains(x, y)) return "hdr_cam_switch";
                 if (hdrRightHit.contains(x, y) || camBtnRefresh.contains(x, y)) return "cam_refresh";
                 if (camBtnCrop.contains(x, y)) return "cam_crop";
                 if (camBtnClose.contains(x, y)) return "cam_close";
@@ -2410,6 +2414,9 @@ public final class PanelView extends View {
             actions.onToggleAdbWifi();
         } else if ("sys_media_mode".equals(id)) {
             actions.onToggleMediaTabMode();
+        } else if ("hdr_cam_switch".equals(id)) {
+            cameraBitmap = null;
+            actions.onCycleCamera();
         } else if ("cam_refresh".equals(id)) {
             actions.onRefreshCamera();
         } else if ("cam_crop".equals(id)) {

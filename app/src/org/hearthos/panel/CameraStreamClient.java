@@ -8,7 +8,13 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Ultra-lightweight local LAN MJPEG / JPEG camera client for Shelly Wall Display Gen 1 (MT6580).
@@ -24,8 +30,25 @@ import java.util.Locale;
  */
 public final class CameraStreamClient {
     public static final int MAX_FRAME_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_DISCOVERY_BYTES = 2 * 1024 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 15000; // Allow cold-start RTSP->MJPEG first I-frame (e.g. Comelit/go2rtc)
+
+    public static final class DiscoveredHaCamera {
+        public final String entityId;
+        public final String friendlyName;
+        public final String state;
+        public final String streamUrl;
+        public final String snapshotUrl;
+
+        public DiscoveredHaCamera(String entityId, String friendlyName, String state, String streamUrl, String snapshotUrl) {
+            this.entityId = entityId;
+            this.friendlyName = friendlyName;
+            this.state = state;
+            this.streamUrl = streamUrl;
+            this.snapshotUrl = snapshotUrl;
+        }
+    }
 
     public static final class CameraSnapshot {
         public final boolean active;
@@ -96,6 +119,88 @@ public final class CameraStreamClient {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /**
+     * Discover all camera.* entities from a local LAN Home Assistant instance (/api/states).
+     * Works generically for Google Home/Nest, Comelit, UniFi, Frigate, Reolink, ESPHome, or any HA camera.
+     */
+    public static List<DiscoveredHaCamera> discoverHomeAssistantCameras(String haBaseUrl, String haToken) throws IOException {
+        if (!isAllowedLanCameraUrl(haBaseUrl)) {
+            throw new IOException("Home Assistant URL must be a local LAN HTTP/HTTPS address");
+        }
+        String base = haBaseUrl.trim();
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        if (base.endsWith("/api")) base = base.substring(0, base.length() - 4);
+        String statesUrl = base + "/api/states";
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(statesUrl).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(6000);
+        conn.setUseCaches(false);
+        conn.setRequestMethod("GET");
+        conn.setRequestProperty("Accept", "application/json");
+        if (haToken != null && !haToken.trim().isEmpty()) {
+            String tok = haToken.trim();
+            conn.setRequestProperty("Authorization", tok.regionMatches(true, 0, "Bearer ", 0, 7) ? tok : ("Bearer " + tok));
+        }
+
+        try {
+            int code = conn.getResponseCode();
+            if (code == 401 || code == 403) {
+                throw new IOException("Home Assistant auth error (HTTP " + code + ")");
+            }
+            if (code < 200 || code >= 300) {
+                throw new IOException("Home Assistant HTTP " + code);
+            }
+            byte[] raw = readBoundedAll(conn.getInputStream(), MAX_DISCOVERY_BYTES);
+            JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+            List<DiscoveredHaCamera> out = new ArrayList<>();
+            for (int i = 0; i < arr.length() && out.size() < 32; i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String eid = item.optString("entity_id", "").trim();
+                if (!eid.startsWith("camera.") || eid.length() > 120) continue;
+                String state = item.optString("state", "unknown");
+                JSONObject attrs = item.optJSONObject("attributes");
+                String friendly = attrs != null ? attrs.optString("friendly_name", "").trim() : "";
+                if (friendly.isEmpty()) friendly = prettifyEntityId(eid);
+                if (friendly.length() > 36) friendly = friendly.substring(0, 36);
+                out.add(new DiscoveredHaCamera(
+                        eid,
+                        friendly,
+                        state,
+                        base + "/api/camera_proxy_stream/" + eid,
+                        base + "/api/camera_proxy/" + eid));
+            }
+            Collections.sort(out, new Comparator<DiscoveredHaCamera>() {
+                @Override
+                public int compare(DiscoveredHaCamera a, DiscoveredHaCamera b) {
+                    return a.friendlyName.compareToIgnoreCase(b.friendlyName);
+                }
+            });
+            return out;
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (Exception e) {
+            throw new IOException("Invalid Home Assistant /api/states JSON: " + e.getMessage());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static String prettifyEntityId(String entityId) {
+        String s = entityId.startsWith("camera.") ? entityId.substring(7) : entityId;
+        String[] parts = s.split("_+");
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(p.charAt(0)));
+            if (p.length() > 1) sb.append(p.substring(1));
+        }
+        return sb.length() == 0 ? "Camera" : sb.toString();
     }
 
     public void configure(String streamUrl, String snapshotUrl, String authHeader, int refreshMs) {

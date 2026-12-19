@@ -150,6 +150,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final boolean maintenanceSafeOff;
         public final String mediaTabMode;
         public final String cameraName;
+        public final int cameraCount;
         public final boolean cameraConfigured;
         public final String cameraCropMode;
         public final CameraStreamClient.CameraSnapshot cameraSnap;
@@ -179,7 +180,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour,
                 boolean adbWifiEnabled, int adbWifiRemainingSec,
                 int memTotalMb, int memAvailableMb, int appPssMb, boolean maintenanceSafeOff,
-                String mediaTabMode, String cameraName, boolean cameraConfigured, String cameraCropMode,
+                String mediaTabMode, String cameraName, int cameraCount, boolean cameraConfigured, String cameraCropMode,
                 CameraStreamClient.CameraSnapshot cameraSnap, boolean cameraRingActive, long cameraRingSeq) {
             this.seq = seq;
             this.roomName = roomName;
@@ -242,6 +243,7 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.maintenanceSafeOff = maintenanceSafeOff;
             this.mediaTabMode = "camera".equals(mediaTabMode) ? "camera" : "audio";
             this.cameraName = (cameraName == null || cameraName.isEmpty()) ? "Doorbell" : cameraName;
+            this.cameraCount = Math.max(0, cameraCount);
             this.cameraConfigured = cameraConfigured;
             this.cameraCropMode = "fit".equals(cameraCropMode) ? "fit" : "fill";
             this.cameraSnap = cameraSnap != null ? cameraSnap : CameraStreamClient.CameraSnapshot.idle();
@@ -959,7 +961,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 lastAppPssMb,
                 maintenanceSafeOff,
                 cfg.mediaTabMode,
-                cfg.cameraName,
+                getActiveCameraProfile() != null ? getActiveCameraProfile().name : cfg.cameraName,
+                resolveCameraProfiles().size(),
                 isCameraConfigured(),
                 cfg.cameraCropMode,
                 lastCameraSnap,
@@ -1411,10 +1414,132 @@ public final class ThermostatService extends Service implements SensorEventListe
         publishUiSnapshot();
     }
 
+    private static final class CameraProfile {
+        final String name;
+        final String entityId;
+        final String streamUrl;
+        final String snapshotUrl;
+
+        CameraProfile(String name, String entityId, String streamUrl, String snapshotUrl) {
+            this.name = name;
+            this.entityId = entityId;
+            this.streamUrl = streamUrl;
+            this.snapshotUrl = snapshotUrl;
+        }
+    }
+
+    private List<CameraProfile> resolveCameraProfiles() {
+        List<CameraProfile> out = new ArrayList<>();
+        if (cfg == null) return out;
+        try {
+            JSONArray arr = new JSONArray(cfg.cameraProfilesJson == null ? "[]" : cfg.cameraProfilesJson);
+            for (int i = 0; i < arr.length() && out.size() < 8; i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String nm = o.optString("name", "").trim();
+                String eid = o.optString("entityId", "").trim();
+                String su = o.optString("streamUrl", "").trim();
+                String sn = o.optString("snapshotUrl", "").trim();
+                if (su.isEmpty() && sn.isEmpty()) continue;
+                if (!su.isEmpty() && !CameraStreamClient.isAllowedLanCameraUrl(su)) su = "";
+                if (!sn.isEmpty() && !CameraStreamClient.isAllowedLanCameraUrl(sn)) sn = "";
+                if (su.isEmpty() && sn.isEmpty()) continue;
+                if (nm.isEmpty()) nm = "Camera " + (out.size() + 1);
+                if (nm.length() > 32) nm = nm.substring(0, 32);
+                out.add(new CameraProfile(nm, eid, su, sn));
+            }
+        } catch (Exception ignored) {
+        }
+        if (out.isEmpty()) {
+            String su = cfg.cameraStreamUrl == null ? "" : cfg.cameraStreamUrl.trim();
+            String sn = cfg.cameraSnapshotUrl == null ? "" : cfg.cameraSnapshotUrl.trim();
+            if (!su.isEmpty() || !sn.isEmpty()) {
+                String nm = (cfg.cameraName == null || cfg.cameraName.trim().isEmpty()) ? "Doorbell" : cfg.cameraName.trim();
+                out.add(new CameraProfile(nm, "", su, sn));
+            }
+        }
+        return out;
+    }
+
+    private CameraProfile getActiveCameraProfile() {
+        List<CameraProfile> list = resolveCameraProfiles();
+        if (list.isEmpty()) return null;
+        int idx = Math.max(0, Math.min(list.size() - 1, cfg.activeCameraIdx));
+        return list.get(idx);
+    }
+
+    private String resolveEffectiveCameraAuth(CameraProfile active) {
+        if (cfg == null) return "";
+        if (cfg.cameraAuthHeader != null && !cfg.cameraAuthHeader.trim().isEmpty()) {
+            return cfg.cameraAuthHeader.trim();
+        }
+        if (cfg.haToken == null || cfg.haToken.trim().isEmpty() || active == null) return "";
+        String haHost = extractHostLower(cfg.haBaseUrl);
+        if (haHost.isEmpty()) return "";
+        String urlHost = extractHostLower(!active.streamUrl.isEmpty() ? active.streamUrl : active.snapshotUrl);
+        if (!haHost.equals(urlHost)) return "";
+        String tok = cfg.haToken.trim();
+        return tok.regionMatches(true, 0, "Bearer ", 0, 7) ? tok : ("Bearer " + tok);
+    }
+
+    private static String extractHostLower(String urlStr) {
+        if (urlStr == null || urlStr.trim().isEmpty()) return "";
+        try {
+            String h = new URL(urlStr.trim()).getHost();
+            return h == null ? "" : h.toLowerCase(java.util.Locale.US);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public void cycleCamera() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                List<CameraProfile> list = resolveCameraProfiles();
+                if (list.size() <= 1) return;
+                int nextIdx = (Math.max(0, cfg.activeCameraIdx) + 1) % list.size();
+                selectCameraInternal(nextIdx, list);
+            }
+        });
+    }
+
+    private boolean selectCameraByIndexOrName(int idx, String nameOrEntity) {
+        List<CameraProfile> list = resolveCameraProfiles();
+        if (list.isEmpty()) return false;
+        int target = -1;
+        if (nameOrEntity != null && !nameOrEntity.trim().isEmpty()) {
+            String needle = nameOrEntity.trim();
+            for (int i = 0; i < list.size(); i++) {
+                CameraProfile p = list.get(i);
+                if (p.name.equalsIgnoreCase(needle) || (!p.entityId.isEmpty() && p.entityId.equalsIgnoreCase(needle))) {
+                    target = i;
+                    break;
+                }
+            }
+        }
+        if (target < 0 && idx >= 0 && idx < list.size()) {
+            target = idx;
+        }
+        if (target < 0) return false;
+        selectCameraInternal(target, list);
+        return true;
+    }
+
+    private void selectCameraInternal(int idx, List<CameraProfile> list) {
+        CameraProfile chosen = list.get(idx);
+        cfg.activeCameraIdx = idx;
+        cfg.cameraName = chosen.name;
+        cfg.cameraStreamUrl = chosen.streamUrl;
+        cfg.cameraSnapshotUrl = chosen.snapshotUrl;
+        latestCameraBitmap.set(null);
+        cfg.saveAtomic(cfgFile);
+        reinitCameraClient();
+        publishUiSnapshot();
+    }
+
     private boolean isCameraConfigured() {
-        if (cfg == null) return false;
-        return (cfg.cameraStreamUrl != null && !cfg.cameraStreamUrl.trim().isEmpty())
-                || (cfg.cameraSnapshotUrl != null && !cfg.cameraSnapshotUrl.trim().isEmpty());
+        return !resolveCameraProfiles().isEmpty();
     }
 
     private boolean isCameraRingActive() {
@@ -1445,7 +1570,11 @@ public final class ThermostatService extends Service implements SensorEventListe
             });
             cameraClient = cc;
         }
-        cc.configure(cfg.cameraStreamUrl, cfg.cameraSnapshotUrl, cfg.cameraAuthHeader, cfg.cameraRefreshMs);
+        CameraProfile active = getActiveCameraProfile();
+        String su = active != null ? active.streamUrl : "";
+        String sn = active != null ? active.snapshotUrl : "";
+        String auth = resolveEffectiveCameraAuth(active);
+        cc.configure(su, sn, auth, cfg.cameraRefreshMs);
         syncCameraActiveState();
     }
 
@@ -2708,6 +2837,79 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 String cm = patch.optString("cameraCropMode", "fill").trim().toLowerCase(java.util.Locale.US);
                                 cfg.cameraCropMode = "fit".equals(cm) ? "fit" : "fill";
                             }
+                            if (patch.has("haBaseUrl")) {
+                                String hu = patch.optString("haBaseUrl", "").trim();
+                                if (hu.isEmpty() || CameraStreamClient.isAllowedLanCameraUrl(hu)) {
+                                    if (!hu.equals(cfg.haBaseUrl)) {
+                                        cfg.haBaseUrl = hu;
+                                        cameraChanged = true;
+                                    }
+                                }
+                            }
+                            if (patch.optBoolean("clearHaToken", false)) {
+                                cfg.haToken = "";
+                                cameraChanged = true;
+                            } else if (patch.has("haToken")) {
+                                String ht = patch.optString("haToken", "").trim();
+                                if (ht.length() <= 512 && !ht.equals(cfg.haToken)) {
+                                    cfg.haToken = ht;
+                                    cameraChanged = true;
+                                }
+                            }
+                            if (patch.has("cameraProfiles")) {
+                                JSONArray rawArr = patch.optJSONArray("cameraProfiles");
+                                JSONArray sanitized = new JSONArray();
+                                if (rawArr != null) {
+                                    for (int i = 0; i < rawArr.length() && sanitized.length() < 8; i++) {
+                                        JSONObject p = rawArr.optJSONObject(i);
+                                        if (p == null) continue;
+                                        String su = p.optString("streamUrl", "").trim();
+                                        String sn = p.optString("snapshotUrl", "").trim();
+                                        if (!su.isEmpty() && !CameraStreamClient.isAllowedLanCameraUrl(su)) su = "";
+                                        if (!sn.isEmpty() && !CameraStreamClient.isAllowedLanCameraUrl(sn)) sn = "";
+                                        if (su.isEmpty() && sn.isEmpty()) continue;
+                                        String nm = p.optString("name", "").trim();
+                                        if (nm.isEmpty()) nm = "Camera " + (sanitized.length() + 1);
+                                        if (nm.length() > 32) nm = nm.substring(0, 32);
+                                        String eid = p.optString("entityId", "").trim();
+                                        if (eid.length() > 120) eid = eid.substring(0, 120);
+                                        try {
+                                            JSONObject item = new JSONObject();
+                                            item.put("name", nm);
+                                            item.put("entityId", eid);
+                                            item.put("streamUrl", su);
+                                            item.put("snapshotUrl", sn);
+                                            sanitized.put(item);
+                                        } catch (Exception ignored) {
+                                        }
+                                    }
+                                }
+                                cfg.cameraProfilesJson = sanitized.toString();
+                                if (sanitized.length() > 0) {
+                                    if (cfg.activeCameraIdx >= sanitized.length()) cfg.activeCameraIdx = 0;
+                                    JSONObject activeObj = sanitized.optJSONObject(cfg.activeCameraIdx);
+                                    if (activeObj != null) {
+                                        cfg.cameraName = activeObj.optString("name", cfg.cameraName);
+                                        cfg.cameraStreamUrl = activeObj.optString("streamUrl", "");
+                                        cfg.cameraSnapshotUrl = activeObj.optString("snapshotUrl", "");
+                                    }
+                                }
+                                latestCameraBitmap.set(null);
+                                cameraChanged = true;
+                            }
+                            if (patch.has("activeCameraIdx")) {
+                                List<CameraProfile> list = resolveCameraProfiles();
+                                int idx = patch.optInt("activeCameraIdx", cfg.activeCameraIdx);
+                                if (!list.isEmpty() && idx >= 0 && idx < list.size() && idx != cfg.activeCameraIdx) {
+                                    CameraProfile chosen = list.get(idx);
+                                    cfg.activeCameraIdx = idx;
+                                    cfg.cameraName = chosen.name;
+                                    cfg.cameraStreamUrl = chosen.streamUrl;
+                                    cfg.cameraSnapshotUrl = chosen.snapshotUrl;
+                                    latestCameraBitmap.set(null);
+                                    cameraChanged = true;
+                                }
+                            }
                             boolean saved = cfg.saveAtomic(cfgFile);
                             if (hueChanged) reinitHueClient();
                             if (mqttChanged) reinitMqttClient();
@@ -2917,7 +3119,82 @@ public final class ThermostatService extends Service implements SensorEventListe
             @Override
             public JSONObject onCameraCommand(final JSONObject cmd) {
                 String action = cmd.optString("action", "status").trim().toLowerCase(java.util.Locale.US);
+                if ("discover_ha".equals(action)) {
+                    JSONObject out = new JSONObject();
+                    try {
+                        final String base = cmd.has("haBaseUrl") && !cmd.optString("haBaseUrl", "").trim().isEmpty()
+                                ? cmd.optString("haBaseUrl", "").trim() : cfg.haBaseUrl;
+                        final String tok = cmd.has("haToken") && !cmd.optString("haToken", "").trim().isEmpty()
+                                ? cmd.optString("haToken", "").trim()
+                                : (!cfg.haToken.isEmpty() ? cfg.haToken : cfg.cameraAuthHeader);
+                        List<CameraStreamClient.DiscoveredHaCamera> found =
+                                CameraStreamClient.discoverHomeAssistantCameras(base, tok);
+                        JSONArray arr = new JSONArray();
+                        for (CameraStreamClient.DiscoveredHaCamera c : found) {
+                            JSONObject o = new JSONObject();
+                            o.put("entity_id", c.entityId);
+                            o.put("name", c.friendlyName);
+                            o.put("state", c.state);
+                            o.put("stream_url", c.streamUrl);
+                            o.put("snapshot_url", c.snapshotUrl);
+                            arr.put(o);
+                        }
+                        if (cmd.optBoolean("save", false) && CameraStreamClient.isAllowedLanCameraUrl(base)) {
+                            final String saveTok = tok;
+                            opsExec.execute(new Runnable() {
+                                @Override public void run() {
+                                    if (cfg.configCorrupt) return;
+                                    cfg.haBaseUrl = base;
+                                    if (saveTok != null && !saveTok.isEmpty()) cfg.haToken = saveTok;
+                                    cfg.saveAtomic(cfgFile);
+                                    reinitCameraClient();
+                                    publishUiSnapshot();
+                                }
+                            });
+                        }
+                        out.put("ok", true);
+                        out.put("count", found.size());
+                        out.put("cameras", arr);
+                    } catch (Exception e) {
+                        try {
+                            out.put("ok", false);
+                            out.put("error", e.getMessage() == null ? "discovery_failed" : e.getMessage());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return out;
+                }
+                if ("select".equals(action)) {
+                    final int idx = cmd.optInt("index", -1);
+                    final String name = cmd.optString("camera", cmd.optString("name", cmd.optString("entity_id", ""))).trim();
+                    try {
+                        Future<Boolean> f = opsExec.submit(new Callable<Boolean>() {
+                            @Override public Boolean call() {
+                                return !cfg.configCorrupt && selectCameraByIndexOrName(idx, name);
+                            }
+                        });
+                        f.get(3, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {
+                    }
+                    return buildCameraStatusJson();
+                }
+                if ("next".equals(action)) {
+                    cycleCamera();
+                    return buildCameraStatusJson();
+                }
                 if ("ring".equals(action)) {
+                    final String targetCam = cmd.optString("camera", cmd.optString("entity_id", "")).trim();
+                    if (!targetCam.isEmpty()) {
+                        try {
+                            Future<Boolean> f = opsExec.submit(new Callable<Boolean>() {
+                                @Override public Boolean call() {
+                                    return !cfg.configCorrupt && selectCameraByIndexOrName(-1, targetCam);
+                                }
+                            });
+                            f.get(2, TimeUnit.SECONDS);
+                        } catch (Exception ignored) {
+                        }
+                    }
                     int durationSec = Math.max(5, Math.min(120, cmd.optInt("durationSec", 30)));
                     boolean forceWake = cmd.optBoolean("forceWake", true);
                     cameraRingUntilMonoMs = SystemClock.elapsedRealtime() + durationSec * 1000L;
@@ -3166,13 +3443,32 @@ public final class ThermostatService extends Service implements SensorEventListe
         if (cs.lastFrameMonoMs > 0L) {
             frameAge = Math.max(0L, ((System.nanoTime() / 1_000_000L) - cs.lastFrameMonoMs) / 1000L);
         }
+        List<CameraProfile> profiles = resolveCameraProfiles();
+        int activeIdx = profiles.isEmpty() ? 0 : Math.max(0, Math.min(profiles.size() - 1, cfg.activeCameraIdx));
+        CameraProfile activeProf = profiles.isEmpty() ? null : profiles.get(activeIdx);
+        JSONArray camArr = new JSONArray();
+        for (int i = 0; i < profiles.size(); i++) {
+            CameraProfile p = profiles.get(i);
+            try {
+                JSONObject po = new JSONObject();
+                po.put("index", i);
+                po.put("name", p.name);
+                po.put("entity_id", p.entityId);
+                po.put("active", i == activeIdx);
+                camArr.put(po);
+            } catch (Exception ignored) {
+            }
+        }
         JSONObject j = new JSONObject();
         try {
             j.put("ok", true);
             j.put("mode_enabled", "camera".equals(cfg.mediaTabMode));
-            j.put("name", cfg.cameraName);
-            j.put("configured", isCameraConfigured());
-            j.put("auth_configured", cfg.cameraAuthHeader != null && !cfg.cameraAuthHeader.isEmpty());
+            j.put("name", activeProf != null ? activeProf.name : cfg.cameraName);
+            j.put("active_index", activeIdx);
+            j.put("camera_count", profiles.size());
+            j.put("cameras", camArr);
+            j.put("configured", !profiles.isEmpty());
+            j.put("auth_configured", !resolveEffectiveCameraAuth(activeProf).isEmpty());
             j.put("active", cs.active);
             j.put("streaming", cs.streaming);
             j.put("stream_mode", cs.mode);

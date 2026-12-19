@@ -269,8 +269,8 @@
                 <span id="cam-status">LIVE · 12 fps</span>
               </div>
               <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9fb4ce" stroke-width="1.6" style="opacity:.85;"><rect x="2" y="6" width="14" height="12" rx="3"/><polygon points="16,10 22,7 22,17 16,14"/><circle cx="8.5" cy="12" r="2.2" fill="#9fb4ce"/></svg>
-              <div id="cam-title" style="font-size:24px;font-weight:700;margin-top:14px;">Doorbell · Front Entry</div>
-              <div id="cam-sub" style="font-size:15px;color:var(--sub);margin-top:6px;">Local LAN MJPEG / JPEG Stream (Zero Cloud)</div>
+              <div id="cam-title" style="font-size:24px;font-weight:700;margin-top:14px;cursor:pointer;" onclick="camCmd('next')">Entrance ▾</div>
+              <div id="cam-sub" style="font-size:15px;color:var(--sub);margin-top:6px;">Tap title to switch HA / LAN cameras · Zero Cloud</div>
             </div>
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
               <button class="sim-btn" style="padding:14px;border-radius:22px;font-weight:700;" onclick="camCmd('refresh')">Refresh</button>
@@ -297,7 +297,7 @@
             <div class="light-card">
               <div class="light-body">
                 <div class="tile-title">Signed OTA</div>
-                <div id="ota-sub" class="tile-sub">v0.8.1 · Ed25519 verified</div>
+                <div id="ota-sub" class="tile-sub">v0.9.0 · Ed25519 verified</div>
               </div>
             </div>
             <div class="light-card" onclick="toggleMediaTabMode()" style="cursor:pointer;">
@@ -548,6 +548,8 @@ function render(st) {
     : '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="18" cy="16" r="3" fill="currentColor"/></svg>';
   if (st.camera) {
     const ring = !!st.camera.ring_active;
+    const multi = Array.isArray(st.camera.cameras) && st.camera.cameras.length > 1;
+    document.getElementById('cam-title').textContent = (st.camera.name || 'Doorbell') + (multi ? ' ▾' : '');
     document.getElementById('cam-frame').style.borderColor = ring ? '#ffa640' : 'var(--rim)';
     document.getElementById('cam-status').textContent = ring ? 'DOORBELL' : `LIVE · ${Math.round(st.camera.fps || 12)} fps`;
     document.getElementById('cam-dot').style.background = ring ? '#ffa640' : '#5cd6a8';

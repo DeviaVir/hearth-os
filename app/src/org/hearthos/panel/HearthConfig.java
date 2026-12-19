@@ -102,6 +102,10 @@ public final class HearthConfig {
     public volatile String cameraAuthHeader = "";        // Optional Authorization header (write-only, redacted)
     public volatile int cameraRefreshMs = 1000;          // Snapshot poll interval (350..10000 ms)
     public volatile String cameraCropMode = "fill";      // "fill" (center-crop) | "fit" (letterbox)
+    public volatile String haBaseUrl = "";               // Optional local Home Assistant URL for camera discovery
+    public volatile String haToken = "";                 // Optional HA Long-Lived Access Token (write-only, redacted)
+    public volatile String cameraProfilesJson = "[]";    // Optional JSON array of up to 8 named LAN camera profiles
+    public volatile int activeCameraIdx = 0;             // Active index inside cameraProfilesJson
 
     public volatile boolean otaAutoCheck = true;
     public volatile boolean otaAutoInstall = true;       // Silent daily auto-install when installed in /system/priv-app
@@ -459,6 +463,11 @@ public final class HearthConfig {
                 cfg.cameraRefreshMs = Math.max(350, Math.min(10000, j.optInt("cameraRefreshMs", 1000)));
                 String ccm = j.optString("cameraCropMode", "fill").trim().toLowerCase(java.util.Locale.US);
                 cfg.cameraCropMode = "fit".equals(ccm) ? "fit" : "fill";
+                cfg.haBaseUrl = j.optString("haBaseUrl", "");
+                cfg.haToken = j.optString("haToken", "");
+                String cpj = j.optString("cameraProfilesJson", "[]").trim();
+                cfg.cameraProfilesJson = cpj.startsWith("[") ? cpj : "[]";
+                cfg.activeCameraIdx = Math.max(0, Math.min(7, j.optInt("activeCameraIdx", 0)));
                 cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", true);
                 cfg.otaAutoInstall = j.optBoolean("otaAutoInstall", true);
                 cfg.otaCheckHour = Math.max(0, Math.min(23, j.optInt("otaCheckHour", 3)));
@@ -504,6 +513,10 @@ public final class HearthConfig {
             j.put("cameraStreamUrl", cameraStreamUrl);
             j.put("cameraSnapshotUrl", cameraSnapshotUrl);
             j.put("cameraAuthHeader", cameraAuthHeader);
+            j.put("haBaseUrl", haBaseUrl);
+            j.put("haToken", haToken);
+            j.put("cameraProfilesJson", cameraProfilesJson);
+            j.put("activeCameraIdx", activeCameraIdx);
             j.put("otaManifestUrl", otaManifestUrl);
         } catch (Exception ignored) {
         }
@@ -588,6 +601,10 @@ public final class HearthConfig {
             j.put("cameraAuthSet", cameraAuthHeader != null && !cameraAuthHeader.isEmpty());
             j.put("cameraRefreshMs", cameraRefreshMs);
             j.put("cameraCropMode", cameraCropMode);
+            j.put("haBaseUrl", stripUrlCredentials(haBaseUrl));
+            j.put("haTokenSet", haToken != null && !haToken.isEmpty());
+            j.put("cameraProfiles", buildRedactedCameraProfilesArray());
+            j.put("activeCameraIdx", activeCameraIdx);
             j.put("otaAutoCheck", otaAutoCheck);
             j.put("otaAutoInstall", otaAutoInstall);
             j.put("otaCheckHour", otaCheckHour);
@@ -595,6 +612,25 @@ public final class HearthConfig {
         } catch (Exception ignored) {
         }
         return j;
+    }
+
+    private org.json.JSONArray buildRedactedCameraProfilesArray() {
+        org.json.JSONArray out = new org.json.JSONArray();
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(cameraProfilesJson == null ? "[]" : cameraProfilesJson);
+            for (int i = 0; i < arr.length() && i < 8; i++) {
+                JSONObject p = arr.optJSONObject(i);
+                if (p == null) continue;
+                JSONObject c = new JSONObject();
+                c.put("name", p.optString("name", "Camera " + (i + 1)));
+                c.put("entityId", p.optString("entityId", ""));
+                c.put("streamUrl", stripUrlCredentials(p.optString("streamUrl", "")));
+                c.put("snapshotUrl", stripUrlCredentials(p.optString("snapshotUrl", "")));
+                out.put(c);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     private static String stripUrlCredentials(String url) {

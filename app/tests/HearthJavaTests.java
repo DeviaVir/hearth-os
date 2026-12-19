@@ -488,6 +488,9 @@ public final class HearthJavaTests {
         cfg.hueAppKey = "SUPER_SECRET_HUE_KEY";
         cfg.mqttPassword = "SUPER_SECRET_MQTT_PW";
         cfg.cameraAuthHeader = "Bearer SUPER_SECRET_CAM_TOKEN";
+        cfg.haBaseUrl = "http://127.0.0.1:8123";
+        cfg.haToken = "SUPER_SECRET_HA_TOKEN";
+        cfg.cameraProfilesJson = "[{\"name\":\"Entrance\",\"entityId\":\"camera.entrance\",\"streamUrl\":\"http://127.0.0.1:8123/api/camera_proxy_stream/camera.entrance\",\"snapshotUrl\":\"http://127.0.0.1:8123/api/camera_proxy/camera.entrance\"}]";
         cfg.mediaTabMode = "camera";
         cfg.cameraName = "Front Door";
         LocalApiServer api = new LocalApiServer(0, new LocalApiServer.Handler() {
@@ -572,8 +575,9 @@ public final class HearthJavaTests {
                     "Cross-origin POST /api/camera must return 403");
             check(httpPostCode(base + "/api/camera", "{\"action\":\"ring\",\"durationSec\":30}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
                     "Authenticated POST /api/camera ring must return 200");
-            check(redCfg.contains("\"mediaTabMode\":\"camera\"") && redCfg.contains("\"cameraAuthSet\":true"),
-                    "Redacted config must include mediaTabMode and cameraAuthSet without leaking token");
+            check(redCfg.contains("\"mediaTabMode\":\"camera\"") && redCfg.contains("\"cameraAuthSet\":true")
+                    && redCfg.contains("\"haTokenSet\":true") && redCfg.contains("\"cameraProfiles\""),
+                    "Redacted config must include mediaTabMode, cameraAuthSet, haTokenSet, and cameraProfiles without leaking tokens");
         } finally {
             api.stop();
         }
@@ -728,6 +732,15 @@ public final class HearthJavaTests {
                                         String hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--frameboundary\r\n\r\n";
                                         os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
                                         os.flush();
+                                    } else if (reqLine != null && reqLine.contains(" /api/states ")) {
+                                        String body = "[{\"entity_id\":\"light.office\",\"state\":\"on\",\"attributes\":{\"friendly_name\":\"Office Light\"}},"
+                                                + "{\"entity_id\":\"camera.google_doorbell\",\"state\":\"streaming\",\"attributes\":{\"friendly_name\":\"Front Doorbell\"}},"
+                                                + "{\"entity_id\":\"camera.driveway_cam\",\"state\":\"idle\",\"attributes\":{\"friendly_name\":\"Driveway\"}}]";
+                                        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+                                        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + b.length + "\r\n\r\n";
+                                        os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                        os.write(b);
+                                        os.flush();
                                     } else if (reqLine != null && reqLine.contains(" /snap.jpg ")) {
                                         String hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
                                         os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
@@ -794,6 +807,23 @@ public final class HearthJavaTests {
             } finally {
                 cam.shutdown();
             }
+            // Verify Home Assistant LAN /api/states camera.* discovery + SSRF rejection
+            java.util.List<CameraStreamClient.DiscoveredHaCamera> haCams =
+                    CameraStreamClient.discoverHomeAssistantCameras("http://127.0.0.1:" + camPort, "TEST_CAM_SECRET");
+            check(haCams.size() == 2, "Expected exactly 2 HA cameras, got " + haCams.size());
+            check("Driveway".equals(haCams.get(0).friendlyName) && "camera.driveway_cam".equals(haCams.get(0).entityId),
+                    "HA cameras must be sorted alphabetically by friendlyName");
+            check("Front Doorbell".equals(haCams.get(1).friendlyName)
+                    && haCams.get(1).streamUrl.endsWith("/api/camera_proxy_stream/camera.google_doorbell")
+                    && haCams.get(1).snapshotUrl.endsWith("/api/camera_proxy/camera.google_doorbell"),
+                    "HA camera proxy stream/snapshot URLs mismatch");
+            boolean haSsrfBlocked = false;
+            try {
+                CameraStreamClient.discoverHomeAssistantCameras("http://8.8.8.8:8123", "SECRET");
+            } catch (java.io.IOException expected) {
+                haSsrfBlocked = true;
+            }
+            check(haSsrfBlocked, "HA camera discovery must block public non-LAN hosts");
         } finally {
             camSrvStop.set(true);
             try { camSrv.close(); } catch (Exception ignored) {}

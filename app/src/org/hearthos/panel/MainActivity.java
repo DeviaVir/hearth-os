@@ -161,6 +161,7 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onToggleAutoOta() { if (service != null) service.toggleAutoOta(); }
     @Override public void onToggleAdbWifi() { if (service != null) service.toggleAdbWifi(); }
     @Override public void onToggleMediaTabMode() { if (service != null) service.toggleMediaTabMode(); }
+    @Override public void onCycleCamera() { if (service != null) service.cycleCamera(); }
     @Override public void onToggleCameraCropMode() { if (service != null) service.toggleCameraCropMode(); }
     @Override public void onRefreshCamera() { if (service != null) service.refreshCameraStream(); }
     @Override public void onDismissCameraRing() { if (service != null) service.dismissCameraRing(); }

@@ -42,7 +42,7 @@ class HearthSimRuntime:
         self.ble_enabled = True
         self.night_mode_lux_threshold = 8.0
         self.ota_status = {
-            "version": "0.8.1",
+            "version": "0.9.0",
             "channel": "github-releases",
             "auto_check": True,
             "manifest_url": "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json",
@@ -51,7 +51,9 @@ class HearthSimRuntime:
         }
         self.media_tab_mode = "audio"
         self.camera = {
-            "name": "Doorbell",
+            "name": "Entrance",
+            "active_index": 0,
+            "cameras": ["Entrance", "Driveway", "Garden"],
             "configured": True,
             "streaming": True,
             "fps": 12.0,
@@ -209,6 +211,11 @@ def create_app(sysfs_root: Optional[Path] = None) -> FastAPI:
             rt.camera["ring_active"] = False
         elif action == "crop":
             rt.camera["crop_mode"] = "fit" if rt.camera["crop_mode"] == "fill" else "fill"
+        elif action == "next":
+            cams = rt.camera.get("cameras", ["Entrance"])
+            idx = (int(rt.camera.get("active_index", 0)) + 1) % len(cams)
+            rt.camera["active_index"] = idx
+            rt.camera["name"] = cams[idx]
         st = rt.state()
         await rt.broadcast()
         return st
