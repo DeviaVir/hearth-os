@@ -1,12 +1,14 @@
 package org.hearthos.panel;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -74,6 +76,11 @@ public final class PanelView extends View {
         void onOtaButtonTap();
         void onToggleAutoOta();
         void onToggleAdbWifi();
+        void onToggleMediaTabMode();
+        void onToggleCameraCropMode();
+        void onRefreshCamera();
+        void onDismissCameraRing();
+        void onCameraTabVisibilityChanged(boolean visible);
         void onRotateApiToken();
         void onOpenWifiSettings();
         void onUserInteraction();
@@ -134,7 +141,19 @@ public final class PanelView extends View {
     private String bridgeLabel, bridgeCount, pairLabel, emptyLights, trackSubtitle;
     private String workLabel, fallbackLabel, earlyLabel, sensorTitle, sensorDetail;
     private String bleTitle, bleDetail, bleSecondTitle, bleSecondDetail;
-    private String autoLabel, wifiDetail, adbLabel;
+    private String autoLabel, wifiDetail, adbLabel, mediaModeLabel;
+    private String camStatusLabel = "Idle", camHintLabel = "", camCropLabel = "Frame: Fill";
+    private Bitmap cameraBitmap;
+    private long lastCameraRingSeq = 0L;
+    private boolean lastReportedCamVisible = false;
+    private final Paint pBitmap = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Rect camSrcRect = new Rect();
+    private final RectF camDstRect = new RectF();
+    private final RectF camViewport = new RectF(36, 92, 684, 502);
+    private final Path camClipPath = new Path();
+    private final RectF camBtnRefresh = new RectF(36, 518, 240, 582);
+    private final RectF camBtnCrop = new RectF(258, 518, 462, 582);
+    private final RectF camBtnClose = new RectF(480, 518, 684, 582);
     private String[] musicLabels;
     private final String[] sceneLabels = new String[4];
     private final String[] tabIds = {"tab_0", "tab_1", "tab_2", "tab_3"};
@@ -233,7 +252,8 @@ public final class PanelView extends View {
             "Chill Mix,Focus,Morning", "",
             true, "23:00", "07:09", false,
             "09:00", "18:00", 21.0, 19.0, false, 18.5, 16.0, 21.0, 0.60, true, true, true, false, true, true, false, 3,
-            false, 0, 0, 0, 0, false);
+            false, 0, 0, 0, 0, false,
+            "audio", "Doorbell", false, "fill", CameraStreamClient.CameraSnapshot.idle(), false, 0L);
 
     private int activeTab = 0;        // 0=Climate, 1=Lights, 2=Music, 3=Settings
     private int settingsSubTab = 0;   // 0=Schedule, 1=Sleep, 2=Sensors, 3=System
@@ -342,8 +362,9 @@ public final class PanelView extends View {
     private final RectF setOtaAuto = new RectF(492, 176, 676, 292);
     private final RectF setSysWifi = new RectF(44, 310, 476, 426);
     private final RectF setSysAdb = new RectF(492, 310, 676, 426);
-    private final RectF setTokenReveal = new RectF(44, 444, 476, 560);
-    private final RectF setTokenRotate = new RectF(492, 444, 676, 560);
+    private final RectF setTokenReveal = new RectF(44, 444, 336, 560);
+    private final RectF setSysMediaMode = new RectF(350, 444, 506, 560);
+    private final RectF setTokenRotate = new RectF(520, 444, 676, 560);
 
     // Bottom Minimal 4-Tab Bar (y=598..720, 180x122 each)
     private final RectF[] tabRects = new RectF[4];
@@ -401,6 +422,7 @@ public final class PanelView extends View {
         prepareSnapshot(null);
         prepareLights();
         prepareMusic();
+        prepareCamera();
         prepareSettings();
     }
 
@@ -438,6 +460,23 @@ public final class PanelView extends View {
             float x = i * 180f;
             tabRects[i] = new RectF(x, 598f, x + 180f, 720f);
         }
+        camClipPath.rewind();
+        camClipPath.addRoundRect(camViewport, 28f, 28f, Path.Direction.CW);
+    }
+
+    public void postCameraFrame(final Bitmap frame, final CameraStreamClient.CameraSnapshot camSnap) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                cameraBitmap = frame;
+                if (camSnap != null) {
+                    camStatusLabel = formatCameraStatus(camSnap, snap.cameraRingActive);
+                }
+                if (activeTab == 2 && isCameraMode() && !snap.nightSleep && !screenOff && isShown()) {
+                    invalidate();
+                }
+            }
+        });
     }
 
     public void postSnapshot(final ThermostatService.UiSnapshot next) {
@@ -453,19 +492,39 @@ public final class PanelView extends View {
                 if (old.nightSleep != next.nightSleep) {
                     stopMotion();
                     if (!next.nightSleep) activeTab = 0;
+                    if (next.nightSleep) cameraBitmap = null;
                 }
+                boolean ringSwitch = next.cameraRingSeq != lastCameraRingSeq;
+                if (ringSwitch) {
+                    lastCameraRingSeq = next.cameraRingSeq;
+                    if (next.cameraRingActive && "camera".equals(next.mediaTabMode) && !next.nightSleep) {
+                        switchTab(2);
+                    }
+                }
+                if (!"camera".equals(next.mediaTabMode)) {
+                    cameraBitmap = null;
+                }
+                syncCameraTabVisibility();
                 if (!draggingVolume) pendingVolume = next.mediaSnap.volumeLevel;
                 long minute = clockMinute;
                 boolean climateChanged = prepareSnapshot(old);
-                boolean changed = minute != clockMinute || old.nightSleep != next.nightSleep;
+                boolean modeChanged = !old.mediaTabMode.equals(next.mediaTabMode);
+                boolean changed = minute != clockMinute || old.nightSleep != next.nightSleep || modeChanged || ringSwitch;
                 if (next.nightSleep || activeTab == 0) changed |= climateChanged;
                 else if (activeTab == 1 && lightsChanged(old)) {
                     prepareLights();
                     changed = true;
-                } else if (activeTab == 2 && musicChanged(old)) {
-                    prepareMusic();
-                    changed = true;
-                } else if (activeTab == 3 && settingsChanged(old)) {
+                } else if (activeTab == 2) {
+                    if ("camera".equals(next.mediaTabMode)) {
+                        if (modeChanged || cameraChanged(old)) {
+                            prepareCamera();
+                            changed = true;
+                        }
+                    } else if (modeChanged || musicChanged(old)) {
+                        prepareMusic();
+                        changed = true;
+                    }
+                } else if (activeTab == 3 && (modeChanged || settingsChanged(old))) {
                     prepareSettings();
                     changed = true;
                 }
@@ -565,7 +624,59 @@ public final class PanelView extends View {
                 || old.otaCheckHour != snap.otaCheckHour || old.otaSilentCapable != snap.otaSilentCapable
                 || old.adbWifiEnabled != snap.adbWifiEnabled || (old.adbWifiRemainingSec + 59) / 60 != (snap.adbWifiRemainingSec + 59) / 60
                 || old.memTotalMb != snap.memTotalMb || old.memAvailableMb != snap.memAvailableMb
-                || !Objects.equals(old.apiTokenFull, snap.apiTokenFull);
+                || !Objects.equals(old.apiTokenFull, snap.apiTokenFull)
+                || !old.mediaTabMode.equals(snap.mediaTabMode);
+    }
+
+    private boolean cameraChanged(ThermostatService.UiSnapshot old) {
+        CameraStreamClient.CameraSnapshot a = old.cameraSnap, b = snap.cameraSnap;
+        return !old.cameraName.equals(snap.cameraName) || old.cameraConfigured != snap.cameraConfigured
+                || !old.cameraCropMode.equals(snap.cameraCropMode) || old.cameraRingActive != snap.cameraRingActive
+                || !old.localIp.equals(snap.localIp)
+                || a.active != b.active || a.streaming != b.streaming
+                || !a.mode.equals(b.mode) || !a.lastError.equals(b.lastError)
+                || a.frameSeq != b.frameSeq;
+    }
+
+    private boolean isCameraMode() {
+        return "camera".equals(snap.mediaTabMode);
+    }
+
+    private void syncCameraTabVisibility() {
+        boolean vis = activeTab == 2 && !snap.nightSleep && isCameraMode();
+        if (vis != lastReportedCamVisible) {
+            lastReportedCamVisible = vis;
+            actions.onCameraTabVisibilityChanged(vis);
+        }
+    }
+
+    private static String formatCameraStatus(CameraStreamClient.CameraSnapshot cs, boolean ringActive) {
+        if (ringActive) return "DOORBELL";
+        if (cs == null) return "IDLE";
+        if (cs.streaming) {
+            if ("mjpeg".equals(cs.mode) && cs.fps >= 0.5f) {
+                return String.format(Locale.US, "LIVE · %d fps", Math.max(1, Math.round(cs.fps)));
+            }
+            return "snapshot".equals(cs.mode) ? "LIVE · SNAP" : "LIVE";
+        }
+        if ("connecting".equals(cs.mode)) return "CONNECTING";
+        if ("unconfigured".equals(cs.mode)) return "NOT SET";
+        if ("error".equals(cs.mode)) return "OFFLINE";
+        return "IDLE";
+    }
+
+    private void prepareCamera() {
+        camStatusLabel = formatCameraStatus(snap.cameraSnap, snap.cameraRingActive);
+        camCropLabel = "fit".equals(snap.cameraCropMode) ? "Frame: Fit" : "Frame: Fill";
+        if (!snap.cameraConfigured) {
+            camHintLabel = "Set cameraStreamUrl via http://" + snap.localIp + ":8021 or OpenClaw";
+        } else if (snap.cameraSnap != null && !snap.cameraSnap.lastError.isEmpty()) {
+            camHintLabel = snap.cameraSnap.lastError;
+        } else if (snap.cameraSnap != null && snap.cameraSnap.streaming) {
+            camHintLabel = "";
+        } else {
+            camHintLabel = "Connecting to " + snap.cameraName + "...";
+        }
     }
 
     private void prepareLights() {
@@ -651,6 +762,7 @@ public final class PanelView extends View {
             wifiDetail = "IP " + snap.localIp + ram + " · v" + OtaManager.CURRENT_VERSION;
             adbLabel = !snap.adbWifiEnabled ? "OFF" : snap.adbWifiRemainingSec > 0
                     ? "ON · " + Math.max(1, (snap.adbWifiRemainingSec + 59) / 60) + "m" : "ON :5555";
+            mediaModeLabel = isCameraMode() ? "Video" : "Audio";
         }
     }
 
@@ -699,7 +811,9 @@ public final class PanelView extends View {
     }
 
     private boolean ambientActive() {
-        return (activeTab == 0 && isHeating()) || (activeTab == 2 && playing());
+        return (activeTab == 0 && isHeating())
+                || (activeTab == 2 && !isCameraMode() && playing())
+                || (activeTab == 2 && isCameraMode() && snap.cameraRingActive);
     }
 
     private float currentC() {
@@ -807,8 +921,10 @@ public final class PanelView extends View {
         drawMinimalHeader(c, tab);
         if (tab == 0) drawClimateTab(c);
         else if (tab == 1) drawLightsTab(c);
-        else if (tab == 2) drawMusicTab(c);
-        else drawSettingsTab(c);
+        else if (tab == 2) {
+            if (isCameraMode()) drawCameraTab(c);
+            else drawMusicTab(c);
+        } else drawSettingsTab(c);
         c.restore();
         frameAlpha = 1f;
     }
@@ -827,7 +943,8 @@ public final class PanelView extends View {
             else if (snap.decision.openWindowPaused) base = glowWindow;
             else heat = animHeatBlend * (.96f + .04f * pulse);
         } else if (tab == 1 && selectedGroup != null && selectedGroup.on) base = glowLightsOn;
-        else if (tab == 2 && playing()) base = glowMusicPlaying;
+        else if (tab == 2 && !isCameraMode() && playing()) base = glowMusicPlaying;
+        else if (tab == 2 && isCameraMode() && snap.cameraRingActive) base = glowLightsOn;
         // Avoid a second full-panel gradient throughout steady heating.
         if (heat == 0f || animHeatBlend < 1f) {
             pGlow.setAlpha(Math.round(255 * alpha));
@@ -963,28 +1080,54 @@ public final class PanelView extends View {
                 c.drawText(clockLabel, 360f, 56f, pText);
             }
         } else if (tab == 2) {
-            CastClient.MediaSnapshot ms = snap.mediaSnap;
-            pFill.setStyle(Paint.Style.FILL);
-            color(pFill, ms.connected ? COL_HEALTHY : COL_MUTED);
-            c.drawCircle(42f, 47f, 5f, pFill);
+            if (isCameraMode()) {
+                boolean live = snap.cameraSnap != null && snap.cameraSnap.streaming;
+                int dotCol = snap.cameraRingActive ? COL_AMBER : (live ? COL_HEALTHY : COL_MUTED);
+                pFill.setStyle(Paint.Style.FILL);
+                color(pFill, dotCol);
+                c.drawCircle(42f, 47f, 5f, pFill);
 
-            pText.setTextAlign(Paint.Align.LEFT);
-            pText.setFakeBoldText(true);
-            pText.setTextSize(26f);
-            color(pText, "hdr_cast_spk".equals(downTarget) ? COL_AMBER : COL_TEXT);
-            drawFit(c, speakerLabel, 232f, 58f, 56f);
+                pText.setTextAlign(Paint.Align.LEFT);
+                pText.setFakeBoldText(true);
+                pText.setTextSize(26f);
+                color(pText, snap.cameraRingActive ? COL_AMBER : COL_TEXT);
+                drawFit(c, snap.cameraName, 232f, 58f, 56f);
 
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setTextSize(26f);
-            color(pText, COL_TEXT);
-            c.drawText(clockLabel, 360f, 56f, pText);
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setTextSize(26f);
+                color(pText, COL_TEXT);
+                c.drawText(clockLabel, 360f, 56f, pText);
 
-            boolean refDown = "hdr_cast_refresh".equals(downTarget);
-            if (refDown) {
-                color(pFill, COL_GLASS_PRESSED);
-                c.drawCircle(666f, 46f, 28f, pFill);
+                boolean refDown = "cam_refresh".equals(downTarget);
+                if (refDown) {
+                    color(pFill, COL_GLASS_PRESSED);
+                    c.drawCircle(666f, 46f, 28f, pFill);
+                }
+                drawRefreshIcon(c, 666f, 46f, 16f, refDown ? COL_AMBER : COL_TEXT_SUB);
+            } else {
+                CastClient.MediaSnapshot ms = snap.mediaSnap;
+                pFill.setStyle(Paint.Style.FILL);
+                color(pFill, ms.connected ? COL_HEALTHY : COL_MUTED);
+                c.drawCircle(42f, 47f, 5f, pFill);
+
+                pText.setTextAlign(Paint.Align.LEFT);
+                pText.setFakeBoldText(true);
+                pText.setTextSize(26f);
+                color(pText, "hdr_cast_spk".equals(downTarget) ? COL_AMBER : COL_TEXT);
+                drawFit(c, speakerLabel, 232f, 58f, 56f);
+
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setTextSize(26f);
+                color(pText, COL_TEXT);
+                c.drawText(clockLabel, 360f, 56f, pText);
+
+                boolean refDown = "hdr_cast_refresh".equals(downTarget);
+                if (refDown) {
+                    color(pFill, COL_GLASS_PRESSED);
+                    c.drawCircle(666f, 46f, 28f, pFill);
+                }
+                drawRefreshIcon(c, 666f, 46f, 16f, refDown ? COL_AMBER : COL_TEXT_SUB);
             }
-            drawRefreshIcon(c, 666f, 46f, 16f, refDown ? COL_AMBER : COL_TEXT_SUB);
         } else {
             // Settings Header: Settings (left) · Clock (center) · Moon Sleep icon (right)
             pText.setTextAlign(Paint.Align.LEFT);
@@ -1365,6 +1508,107 @@ public final class PanelView extends View {
         drawSegmentedCapsule(c, bottomCapsule, castPresetRects, musicLabels, -1, castIds);
     }
 
+    // ---- Tab 2 (Video Mode): Live Doorbell / LAN Camera Feed ----
+
+    private void drawCameraTab(Canvas c) {
+        boolean ring = snap.cameraRingActive;
+        drawPill(c, camViewport, 28f, COL_GLASS_SOFT, ring ? COL_AMBER : COL_GLASS_RIM, ring ? 2.4f : 1.2f);
+
+        Bitmap bmp = cameraBitmap;
+        if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
+            int bw = bmp.getWidth();
+            int bh = bmp.getHeight();
+            float vw = camViewport.width();
+            float vh = camViewport.height();
+            float bmpAspect = (float) bw / (float) bh;
+            float viewAspect = vw / vh;
+
+            if ("fit".equals(snap.cameraCropMode)) {
+                camSrcRect.set(0, 0, bw, bh);
+                if (bmpAspect > viewAspect) {
+                    float drawH = vw / bmpAspect;
+                    float top = camViewport.top + (vh - drawH) * 0.5f;
+                    camDstRect.set(camViewport.left, top, camViewport.right, top + drawH);
+                } else {
+                    float drawW = vh * bmpAspect;
+                    float left = camViewport.left + (vw - drawW) * 0.5f;
+                    camDstRect.set(left, camViewport.top, left + drawW, camViewport.bottom);
+                }
+            } else {
+                camDstRect.set(camViewport);
+                if (bmpAspect > viewAspect) {
+                    int cropW = Math.max(1, Math.round(bh * viewAspect));
+                    int left = Math.max(0, (bw - cropW) / 2);
+                    camSrcRect.set(left, 0, Math.min(bw, left + cropW), bh);
+                } else {
+                    int cropH = Math.max(1, Math.round(bw / viewAspect));
+                    int top = Math.max(0, (bh - cropH) / 2);
+                    camSrcRect.set(0, top, bw, Math.min(bh, top + cropH));
+                }
+            }
+
+            c.save();
+            c.clipPath(camClipPath);
+            pBitmap.setAlpha(Math.round(255f * frameAlpha));
+            c.drawBitmap(bmp, camSrcRect, camDstRect, pBitmap);
+            c.restore();
+
+            // Re-stroke crisp glass rim above video edge
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(ring ? 2.6f : 1.2f);
+            color(pStroke, ring ? COL_AMBER : COL_GLASS_RIM);
+            c.drawRoundRect(camViewport, 28f, 28f, pStroke);
+        } else {
+            drawCameraIcon(c, camViewport.centerX(), camViewport.centerY() - 44f, 32f,
+                    ring ? COL_AMBER : COL_MUTED);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setFakeBoldText(true);
+            pText.setTextSize(28f);
+            color(pText, COL_TEXT);
+            drawFit(c, snap.cameraConfigured ? snap.cameraName : "Doorbell Camera Not Configured",
+                    580f, camViewport.centerX(), camViewport.centerY() + 26f);
+
+            pText.setFakeBoldText(false);
+            pText.setTextSize(21f);
+            color(pText, snap.cameraSnap != null && !snap.cameraSnap.lastError.isEmpty() ? COL_AMBER : COL_TEXT_SUB);
+            drawFit(c, camHintLabel, 580f, camViewport.centerX(), camViewport.centerY() + 66f);
+        }
+
+        // Floating status pill at top-right inside viewport
+        boolean live = snap.cameraSnap != null && snap.cameraSnap.streaming;
+        scratch.set(camViewport.right - 168f, camViewport.top + 16f, camViewport.right - 16f, camViewport.top + 54f);
+        drawPill(c, scratch, 19f, ring ? 0xDDFFA640 : 0xB80B0D12, ring ? COL_AMBER : COL_GLASS_RIM, 1f);
+        pFill.setStyle(Paint.Style.FILL);
+        color(pFill, ring ? COL_PILL_DARK_TEXT : (live ? COL_HEALTHY : COL_MUTED));
+        c.drawCircle(scratch.left + 20f, scratch.centerY(), 5f, pFill);
+        pText.setTextAlign(Paint.Align.LEFT);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(17f);
+        color(pText, ring ? COL_PILL_DARK_TEXT : COL_TEXT);
+        drawFit(c, camStatusLabel, scratch.width() - 36f, scratch.left + 32f, scratch.centerY() + 6f);
+
+        // Bottom frosted control row (Refresh · Fill/Fit · Dismiss / Climate)
+        boolean rDown = "cam_refresh".equals(downTarget);
+        drawPill(c, camBtnRefresh, 26f, rDown ? COL_PILL_WHITE : COL_GLASS_SOFT, COL_GLASS_RIM, 1f);
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setFakeBoldText(true);
+        pText.setTextSize(21f);
+        color(pText, rDown ? COL_PILL_DARK_TEXT : COL_TEXT);
+        c.drawText("Refresh", camBtnRefresh.centerX(), camBtnRefresh.centerY() + 7f, pText);
+
+        boolean cDown = "cam_crop".equals(downTarget);
+        drawPill(c, camBtnCrop, 26f, cDown ? COL_PILL_WHITE : COL_GLASS_SOFT, COL_GLASS_RIM, 1f);
+        color(pText, cDown ? COL_PILL_DARK_TEXT : COL_TEXT);
+        c.drawText(camCropLabel, camBtnCrop.centerX(), camBtnCrop.centerY() + 7f, pText);
+
+        boolean xDown = "cam_close".equals(downTarget);
+        drawPill(c, camBtnClose, 26f,
+                xDown ? COL_PILL_WHITE : (ring ? COL_AMBER : COL_GLASS_SOFT),
+                ring ? COL_AMBER : COL_GLASS_RIM, 1f);
+        color(pText, (xDown || ring) ? COL_PILL_DARK_TEXT : COL_TEXT_SUB);
+        c.drawText(ring ? "Dismiss" : "Climate", camBtnClose.centerX(), camBtnClose.centerY() + 7f, pText);
+    }
+
     private void scaleControl(Canvas c, RectF bounds, int index) {
         c.save();
         float s = pressScale[index];
@@ -1481,8 +1725,11 @@ public final class PanelView extends View {
             long nowMs = SystemClock.elapsedRealtime();
             boolean revealed = nowMs < tokenRevealUntilMonoMs;
             drawGlassRow(c, setTokenReveal, "LAN Bearer Token",
-                    revealed ? snap.apiTokenFull : "Tap to reveal full token (60s)",
+                    revealed ? snap.apiTokenFull : "Tap to reveal (60s)",
                     revealed ? COL_AMBER : COL_TEXT_SUB, "sys_token_reveal".equals(downTarget) || revealed);
+
+            drawGlassToggle(c, setSysMediaMode, "Tab 3 Mode", mediaModeLabel,
+                    isCameraMode(), "sys_media_mode".equals(downTarget));
 
             boolean rotConfirm = nowMs < rotateConfirmUntilMonoMs;
             boolean rotDown = "sys_token_rotate".equals(downTarget);
@@ -1520,14 +1767,16 @@ public final class PanelView extends View {
 
             if (i == 0) drawThermoIcon(c, cx, iy, 17f, fg);
             else if (i == 1) drawBulbIcon(c, cx, iy, 17f, fg, active);
-            else if (i == 2) drawMusicIcon(c, cx, iy, 17f, fg);
-            else drawGearIcon(c, cx, iy, 16f, fg);
+            else if (i == 2) {
+                if (isCameraMode()) drawCameraIcon(c, cx, iy, 17f, snap.cameraRingActive ? COL_AMBER : fg);
+                else drawMusicIcon(c, cx, iy, 17f, fg);
+            } else drawGearIcon(c, cx, iy, 16f, fg);
 
             pText.setTextAlign(Paint.Align.CENTER);
             pText.setFakeBoldText(active);
             pText.setTextSize(21f);
-            color(pText, fg);
-            c.drawText(tabLabels[i], cx, 690f, pText);
+            color(pText, (i == 2 && isCameraMode() && snap.cameraRingActive) ? COL_AMBER : fg);
+            c.drawText((i == 2 && isCameraMode()) ? "Camera" : tabLabels[i], cx, 690f, pText);
         }
     }
 
@@ -1904,16 +2153,23 @@ public final class PanelView extends View {
             }
             if (pageCount > 1 && sceneRects[3].contains(x, y)) return "hue_page";
         } else if (activeTab == 2) {
-            if (hdrLeftHit.contains(x, y)) return "hdr_cast_spk";
-            if (hdrRightHit.contains(x, y)) return "hdr_cast_refresh";
-            if (btnCastPrev.contains(x, y)) return "cast_prev";
-            if (btnCastPlay.contains(x, y)) return "cast_play";
-            if (btnCastNext.contains(x, y)) return "cast_next";
-            if (btnCastStop.contains(x, y)) return "cast_stop";
-            if (castVolBar.contains(x, y)) return "cast_vol";
-            if (btnCastMute.contains(x, y)) return "cast_mute";
-            for (int i = 0; i < 3; i++) {
-                if (castPresetRects[i].contains(x, y)) return castIds[i];
+            if (isCameraMode()) {
+                if (hdrRightHit.contains(x, y) || camBtnRefresh.contains(x, y)) return "cam_refresh";
+                if (camBtnCrop.contains(x, y)) return "cam_crop";
+                if (camBtnClose.contains(x, y)) return "cam_close";
+                if (camViewport.contains(x, y)) return "cam_viewport";
+            } else {
+                if (hdrLeftHit.contains(x, y)) return "hdr_cast_spk";
+                if (hdrRightHit.contains(x, y)) return "hdr_cast_refresh";
+                if (btnCastPrev.contains(x, y)) return "cast_prev";
+                if (btnCastPlay.contains(x, y)) return "cast_play";
+                if (btnCastNext.contains(x, y)) return "cast_next";
+                if (btnCastStop.contains(x, y)) return "cast_stop";
+                if (castVolBar.contains(x, y)) return "cast_vol";
+                if (btnCastMute.contains(x, y)) return "cast_mute";
+                for (int i = 0; i < 3; i++) {
+                    if (castPresetRects[i].contains(x, y)) return castIds[i];
+                }
             }
         } else {
             if (hdrRightHit.contains(x, y)) return "hdr_sleep";
@@ -1956,6 +2212,7 @@ public final class PanelView extends View {
                 if (setSysWifi.contains(x, y)) return "sys_wifi";
                 if (setSysAdb.contains(x, y)) return "sys_adb";
                 if (setTokenReveal.contains(x, y)) return "sys_token_reveal";
+                if (setSysMediaMode.contains(x, y)) return "sys_media_mode";
                 if (setTokenRotate.contains(x, y)) return "sys_token_rotate";
             }
         }
@@ -1972,8 +2229,11 @@ public final class PanelView extends View {
         activeTab = next;
         tabStart = SystemClock.uptimeMillis();
         if (next == 1) prepareLights();
-        else if (next == 2) prepareMusic();
-        else if (next == 3) prepareSettings();
+        else if (next == 2) {
+            if (isCameraMode()) prepareCamera();
+            else prepareMusic();
+        } else if (next == 3) prepareSettings();
+        syncCameraTabVisibility();
         clearConfirmations();
     }
 
@@ -2148,6 +2408,18 @@ public final class PanelView extends View {
             actions.onOpenWifiSettings();
         } else if ("sys_adb".equals(id)) {
             actions.onToggleAdbWifi();
+        } else if ("sys_media_mode".equals(id)) {
+            actions.onToggleMediaTabMode();
+        } else if ("cam_refresh".equals(id)) {
+            actions.onRefreshCamera();
+        } else if ("cam_crop".equals(id)) {
+            actions.onToggleCameraCropMode();
+        } else if ("cam_close".equals(id)) {
+            if (snap.cameraRingActive) actions.onDismissCameraRing();
+            else switchTab(0);
+        } else if ("cam_viewport".equals(id)) {
+            if (snap.cameraRingActive) actions.onDismissCameraRing();
+            else actions.onRefreshCamera();
         } else if ("sys_ota".equals(id)) {
             actions.onOtaButtonTap();
         } else if ("sys_ota_auto".equals(id)) {
@@ -2342,6 +2614,23 @@ public final class PanelView extends View {
         c.drawLine(cx - r * 0.45f + 4f, cy + r * 0.50f, cx - r * 0.45f + 4f, cy - r * 0.65f, pStroke);
         c.drawLine(cx + r * 0.45f + 4f, cy + r * 0.35f, cx + r * 0.45f + 4f, cy - r * 0.80f, pStroke);
         c.drawLine(cx - r * 0.45f + 4f, cy - r * 0.65f, cx + r * 0.45f + 4f, cy - r * 0.80f, pStroke);
+    }
+
+    private void drawCameraIcon(Canvas c, float cx, float cy, float r, int col) {
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(2.6f);
+        color(pStroke, col);
+        c.drawRoundRect(cx - r, cy - r * 0.68f, cx + r * 0.42f, cy + r * 0.68f, 4f, 4f, pStroke);
+        tmpPath.rewind();
+        tmpPath.moveTo(cx + r * 0.48f, cy - r * 0.28f);
+        tmpPath.lineTo(cx + r * 1.02f, cy - r * 0.56f);
+        tmpPath.lineTo(cx + r * 1.02f, cy + r * 0.56f);
+        tmpPath.lineTo(cx + r * 0.48f, cy + r * 0.28f);
+        tmpPath.close();
+        c.drawPath(tmpPath, pStroke);
+        pFill.setStyle(Paint.Style.FILL);
+        color(pFill, col);
+        c.drawCircle(cx - r * 0.30f, cy, r * 0.24f, pFill);
     }
 
     private void drawGearIcon(Canvas c, float cx, float cy, float r, int col) {

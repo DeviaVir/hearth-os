@@ -50,6 +50,7 @@ public final class LocalApiServer {
         boolean onOutdoorTemp(double tempC);
         boolean onMediaCommand(JSONObject cmd);
         boolean onHueCommand(JSONObject cmd);
+        JSONObject onCameraCommand(JSONObject cmd);
         JSONObject onOtaCommand(JSONObject cmd) throws Exception;
         JSONObject onAdbCommand(JSONObject cmd) throws Exception;
     }
@@ -80,8 +81,15 @@ public final class LocalApiServer {
             + "<div class=c><h2>Philips Hue Bridge v2 (Local LAN)</h2>"
             + "<input id=hueIp placeholder='Hue Bridge IP (e.g. 192.168.1.20)'>"
             + "<button onclick='pairHue()'>Press Link Button → Pair</button></div>"
-            + "<div class=c><h2>Room, Schedule, Night Sleep, BLU H&amp;T, MQTT &amp; Music</h2>"
+            + "<div class=c><h2>Room, Schedule, Night Sleep, BLU H&amp;T, MQTT, Music &amp; Camera</h2>"
             + "<input id=room placeholder='Room Name (e.g. Office)'>"
+            + "<select id=mediaMode style='width:100%;padding:10px;border-radius:10px;border:1px solid #2a3448;background:#090c12;color:#fff;margin:5px 0 10px'>"
+            + "<option value='audio'>Tab 3: Audio (Google Cast / YT Music)</option>"
+            + "<option value='camera'>Tab 3: Video (Doorbell / LAN Camera)</option></select>"
+            + "<input id=camName placeholder='Camera Name (e.g. Doorbell)'>"
+            + "<input id=camStream placeholder='Camera MJPEG Stream URL (e.g. http://192.168.x.x:1984/api/stream.mjpeg?src=doorbell)'>"
+            + "<input id=camSnap placeholder='Camera JPEG Snapshot Fallback URL (e.g. http://192.168.x.x:8123/api/camera_proxy/camera.doorbell)'>"
+            + "<input id=camAuth type=password placeholder='Camera Authorization Header (e.g. Bearer <HA_TOKEN>, write-only)'>"
             + "<input id=nightStart placeholder='Night Sleep Start HH:MM (e.g. 23:00)'>"
             + "<input id=nightEnd placeholder='Night Sleep End HH:MM (e.g. 07:09)'>"
             + "<input id=workStart placeholder='Work Hours Start HH:MM (e.g. 09:00)'>"
@@ -108,11 +116,12 @@ public final class LocalApiServer {
             + "workStart.value=C.workStart||'09:00';workEnd.value=C.workEnd||'18:00';"
             + "workTarget.value=C.workTargetC||21.0;fallTarget.value=C.fallbackTargetC||19.0;"
             + "mqttHost.value=C.mqttHost||'';mqttPort.value=C.mqttPort||1883;"
-            + "castHost.value=C.castHost||'';castPort.value=C.castPort||8009;castPresets.value=C.castPresets||'';musicHook.value=C.musicWebhookUrl||'';}"
+            + "castHost.value=C.castHost||'';castPort.value=C.castPort||8009;castPresets.value=C.castPresets||'';musicHook.value=C.musicWebhookUrl||'';"
+            + "mediaMode.value=C.mediaTabMode||'audio';camName.value=C.cameraName||'Doorbell';camStream.value=C.cameraStreamUrl||'';camSnap.value=C.cameraSnapshotUrl||'';}"
             + "async function adj(d){await fetch('/api/thermostat',{method:'POST',headers:hdrs(),body:JSON.stringify({delta_c:d})});load();}"
-            + "async function saveCfg(){const p={roomName:room.value,nightStart:nightStart.value,nightEnd:nightEnd.value,workStart:workStart.value,workEnd:workEnd.value,workTargetC:parseFloat(workTarget.value||'21'),fallbackTargetC:parseFloat(fallTarget.value||'19'),hueBridgeIp:hueIp.value,bleSensorMac:bleMac.value,mqttHost:mqttHost.value,mqttPort:parseInt(mqttPort.value||'1883',10),castHost:castHost.value,castPort:parseInt(castPort.value||'8009',10),castPresets:castPresets.value,musicWebhookUrl:musicHook.value};"
-            + "if(mqttUser.value)p.mqttUser=mqttUser.value;if(mqttPass.value)p.mqttPassword=mqttPass.value;if(musicTok.value)p.musicWebhookToken=musicTok.value;"
-            + "await fetch('/api/config',{method:'POST',headers:hdrs(),body:JSON.stringify(p)});mqttPass.value='';musicTok.value='';load();}"
+            + "async function saveCfg(){const p={roomName:room.value,mediaTabMode:mediaMode.value,cameraName:camName.value,cameraStreamUrl:camStream.value,cameraSnapshotUrl:camSnap.value,nightStart:nightStart.value,nightEnd:nightEnd.value,workStart:workStart.value,workEnd:workEnd.value,workTargetC:parseFloat(workTarget.value||'21'),fallbackTargetC:parseFloat(fallTarget.value||'19'),hueBridgeIp:hueIp.value,bleSensorMac:bleMac.value,mqttHost:mqttHost.value,mqttPort:parseInt(mqttPort.value||'1883',10),castHost:castHost.value,castPort:parseInt(castPort.value||'8009',10),castPresets:castPresets.value,musicWebhookUrl:musicHook.value};"
+            + "if(mqttUser.value)p.mqttUser=mqttUser.value;if(mqttPass.value)p.mqttPassword=mqttPass.value;if(musicTok.value)p.musicWebhookToken=musicTok.value;if(camAuth.value)p.cameraAuthHeader=camAuth.value;"
+            + "await fetch('/api/config',{method:'POST',headers:hdrs(),body:JSON.stringify(p)});mqttPass.value='';musicTok.value='';camAuth.value='';load();}"
             + "async function pairHue(){const r=await(await fetch('/api/hue/pair',{method:'POST',headers:hdrs(),body:JSON.stringify({bridge_ip:hueIp.value})})).json();alert(JSON.stringify(r));load();}"
             + "</script></body></html>";
 
@@ -335,6 +344,9 @@ public final class LocalApiServer {
                         return;
                     }
                     resp = handler.getStateJson();
+                } else if ("/api/camera".equals(path)) {
+                    JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
+                    resp = handler.onCameraCommand(j);
                 } else if ("/api/ota".equals(path)) {
                     JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
                     resp = handler.onOtaCommand(j);

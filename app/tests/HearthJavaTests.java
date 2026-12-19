@@ -50,13 +50,13 @@ public final class HearthJavaTests {
         check(badHexRejected, "hexToBytes must reject '+a'");
 
         // 2. Cross-language Ed25519 OTA manifest + anti-downgrade check
-        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 700);
-        check("0.7.0".equals(vm.version) && vm.versionCode == 700, "Verified manifest mismatch");
+        OtaManager.VerifiedManifest vm = OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, OtaManager.CURRENT_VERSION_CODE);
+        check(OtaManager.CURRENT_VERSION.equals(vm.version) && vm.versionCode == OtaManager.CURRENT_VERSION_CODE, "Verified manifest mismatch");
         boolean downgradeBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, 701); } catch (SecurityException e) { downgradeBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson, pubKeyHex, OtaManager.CURRENT_VERSION_CODE + 1); } catch (SecurityException e) { downgradeBlocked = true; }
         check(downgradeBlocked, "Downgrade manifest must be rejected");
         boolean tamperedBlocked = false;
-        try { OtaManager.verifySignedManifestJson(manifestJson.replace("0.7.0", "9.9.9"), pubKeyHex, 700); } catch (SecurityException e) { tamperedBlocked = true; }
+        try { OtaManager.verifySignedManifestJson(manifestJson.replace(OtaManager.CURRENT_VERSION, "9.9.9"), pubKeyHex, OtaManager.CURRENT_VERSION_CODE); } catch (SecurityException e) { tamperedBlocked = true; }
         check(tamperedBlocked, "Tampered manifest must throw SecurityException");
 
         // 3. BTHome v2 high-res AND compact+button (0x2E/0x3A/0x45)
@@ -487,6 +487,9 @@ public final class HearthJavaTests {
         //    exact application/json, strict Origin, UTF-8 "Küche", redacted config
         cfg.hueAppKey = "SUPER_SECRET_HUE_KEY";
         cfg.mqttPassword = "SUPER_SECRET_MQTT_PW";
+        cfg.cameraAuthHeader = "Bearer SUPER_SECRET_CAM_TOKEN";
+        cfg.mediaTabMode = "camera";
+        cfg.cameraName = "Front Door";
         LocalApiServer api = new LocalApiServer(0, new LocalApiServer.Handler() {
             public String getApiToken() { return cfg.apiToken; }
             public JSONObject getHealthJson() { return new JSONObject().put("ok", true).put("ready", true); }
@@ -499,6 +502,10 @@ public final class HearthJavaTests {
             public boolean onOutdoorTemp(double t) { return true; }
             public boolean onMediaCommand(JSONObject cmd) { return "play_pause".equals(cmd.optString("action", "")); }
             public boolean onHueCommand(JSONObject cmd) { return "group".equals(cmd.optString("action", "")); }
+            public JSONObject onCameraCommand(JSONObject cmd) {
+                String a = cmd.optString("action", "status");
+                return new JSONObject().put("ok", true).put("action", a).put("ring_active", "ring".equals(a));
+            }
             public JSONObject onOtaCommand(JSONObject cmd) throws Exception {
                 String a = cmd.optString("action", "status");
                 return new JSONObject().put("ok", true).put("action", a)
@@ -558,6 +565,15 @@ public final class HearthJavaTests {
                     "Cross-origin POST /api/system/adb must return 403");
             check(httpPostCode(base + "/api/system/adb", "{\"enabled\":true,\"timeout_sec\":600}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
                     "Authenticated POST /api/system/adb must return 200");
+            // Camera / Doorbell endpoint requires Bearer auth + same-origin + JSON
+            check(httpPostCode(base + "/api/camera", "{\"action\":\"ring\"}", null, "application/json", null) == 401,
+                    "Unauthenticated POST /api/camera must return 401");
+            check(httpPostCode(base + "/api/camera", "{\"action\":\"ring\"}", "Bearer " + cfg.apiToken, "application/json", "https://evil.example") == 403,
+                    "Cross-origin POST /api/camera must return 403");
+            check(httpPostCode(base + "/api/camera", "{\"action\":\"ring\",\"durationSec\":30}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated POST /api/camera ring must return 200");
+            check(redCfg.contains("\"mediaTabMode\":\"camera\"") && redCfg.contains("\"cameraAuthSet\":true"),
+                    "Redacted config must include mediaTabMode and cameraAuthSet without leaking token");
         } finally {
             api.stop();
         }
@@ -651,6 +667,109 @@ public final class HearthJavaTests {
             Thread.sleep(250);
         } finally {
             cast.stop();
+        }
+
+        // 11. LIVE CameraStreamClient: LAN SSRF guard, MJPEG multipart + Bearer auth, JPEG snapshot fallback, instant stop
+        check(CameraStreamClient.isAllowedLanCameraUrl("http://127.0.0.1:8123/api/camera_proxy/camera.doorbell"),
+                "Loopback camera URL must be allowed");
+        check(!CameraStreamClient.isAllowedLanCameraUrl("http://8.8.8.8/stream.mjpeg"),
+                "Public IP camera URL must be blocked (SSRF/token leak guard)");
+        check(!CameraStreamClient.isAllowedLanCameraUrl("file:///etc/passwd"),
+                "Non-HTTP camera URL must be blocked");
+
+        final byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x02, (byte) 0xFF, (byte) 0xD9};
+        final AtomicBoolean sawBearer = new AtomicBoolean(false);
+        final java.net.ServerSocket camSrv = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+        final int camPort = camSrv.getLocalPort();
+        final AtomicBoolean camSrvStop = new AtomicBoolean(false);
+        Thread camSrvThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!camSrvStop.get()) {
+                    try {
+                        final java.net.Socket s = camSrv.accept();
+                        s.setSoTimeout(3000);
+                        Thread h = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.ISO_8859_1));
+                                    String reqLine = br.readLine();
+                                    String line;
+                                    while ((line = br.readLine()) != null && !line.isEmpty()) {
+                                        if (line.toLowerCase(java.util.Locale.US).startsWith("authorization:")
+                                                && line.contains("Bearer TEST_CAM_SECRET")) {
+                                            sawBearer.set(true);
+                                        }
+                                    }
+                                    OutputStream os = s.getOutputStream();
+                                    if (reqLine != null && reqLine.contains(" /mjpeg ")) {
+                                        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+                                        os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                        for (int i = 0; i < 3; i++) {
+                                            String part = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
+                                            os.write(part.getBytes(StandardCharsets.ISO_8859_1));
+                                            os.write(fakeJpeg);
+                                            os.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                            os.flush();
+                                            Thread.sleep(30);
+                                        }
+                                    } else if (reqLine != null && reqLine.contains(" /snap.jpg ")) {
+                                        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
+                                        os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                        os.write(fakeJpeg);
+                                        os.flush();
+                                    } else {
+                                        os.write("HTTP/1.1 500 ERR\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                        os.flush();
+                                    }
+                                } catch (Exception ignored) {
+                                } finally {
+                                    try { s.close(); } catch (Exception ignored) {}
+                                }
+                            }
+                        });
+                        h.setDaemon(true);
+                        h.start();
+                    } catch (Exception ignored) {
+                        if (camSrvStop.get()) break;
+                    }
+                }
+            }
+        });
+        camSrvThread.setDaemon(true);
+        camSrvThread.start();
+        try {
+            final CountDownLatch mjpegFrames = new CountDownLatch(3);
+            final CountDownLatch snapFallback = new CountDownLatch(1);
+            CameraStreamClient cam = new CameraStreamClient(new CameraStreamClient.Listener() {
+                @Override
+                public void onJpegFrame(byte[] jpegBytes, CameraStreamClient.CameraSnapshot snap) {
+                    if (jpegBytes.length == fakeJpeg.length && "mjpeg".equals(snap.mode)) {
+                        mjpegFrames.countDown();
+                    } else if (jpegBytes.length == fakeJpeg.length && "snapshot".equals(snap.mode)) {
+                        snapFallback.countDown();
+                    }
+                }
+                @Override
+                public void onCameraStatus(CameraStreamClient.CameraSnapshot snap) {}
+            });
+            try {
+                cam.configure("http://127.0.0.1:" + camPort + "/mjpeg", "", "Bearer TEST_CAM_SECRET", 400);
+                cam.setActive(true);
+                check(mjpegFrames.await(5, TimeUnit.SECONDS), "Timed out receiving 3 MJPEG frames");
+                check(sawBearer.get(), "CameraStreamClient must send Authorization Bearer header to LAN host");
+                // Now verify automatic fallback from failing stream URL to snapshot URL
+                cam.configure("http://127.0.0.1:" + camPort + "/fail", "http://127.0.0.1:" + camPort + "/snap.jpg", "Bearer TEST_CAM_SECRET", 400);
+                check(snapFallback.await(5, TimeUnit.SECONDS), "Timed out falling back to JPEG snapshot URL");
+                cam.setActive(false);
+                check(!cam.getSnapshot().active, "CameraStreamClient must report active=false after setActive(false)");
+            } finally {
+                cam.shutdown();
+            }
+        } finally {
+            camSrvStop.set(true);
+            try { camSrv.close(); } catch (Exception ignored) {}
         }
 
         System.out.println("ALL_JAVA_TESTS_PASSED");

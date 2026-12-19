@@ -95,6 +95,14 @@ public final class HearthConfig {
     public volatile String musicWebhookToken = "";
     public volatile String castDefaultStreamUrl = "";
 
+    public volatile String mediaTabMode = "audio";       // "audio" (Cast/YT Music) | "camera" (MJPEG/JPEG Doorbell)
+    public volatile String cameraName = "Doorbell";
+    public volatile String cameraStreamUrl = "";         // LAN MJPEG stream (e.g. go2rtc or HA camera_proxy_stream)
+    public volatile String cameraSnapshotUrl = "";       // Optional LAN JPEG snapshot fallback (e.g. HA camera_proxy)
+    public volatile String cameraAuthHeader = "";        // Optional Authorization header (write-only, redacted)
+    public volatile int cameraRefreshMs = 1000;          // Snapshot poll interval (350..10000 ms)
+    public volatile String cameraCropMode = "fill";      // "fill" (center-crop) | "fit" (letterbox)
+
     public volatile boolean otaAutoCheck = true;
     public volatile boolean otaAutoInstall = true;       // Silent daily auto-install when installed in /system/priv-app
     public volatile int otaCheckHour = 3;                // 03:00 local (+ per-device minute stagger 0..29)
@@ -441,6 +449,16 @@ public final class HearthConfig {
                 cfg.musicWebhookUrl = j.optString("musicWebhookUrl", "");
                 cfg.musicWebhookToken = j.optString("musicWebhookToken", "");
                 cfg.castDefaultStreamUrl = j.optString("castDefaultStreamUrl", "");
+                String mtm = j.optString("mediaTabMode", "audio").trim().toLowerCase(java.util.Locale.US);
+                cfg.mediaTabMode = "camera".equals(mtm) ? "camera" : "audio";
+                String cn = j.optString("cameraName", "Doorbell").trim();
+                cfg.cameraName = cn.isEmpty() ? "Doorbell" : (cn.length() > 32 ? cn.substring(0, 32) : cn);
+                cfg.cameraStreamUrl = j.optString("cameraStreamUrl", "");
+                cfg.cameraSnapshotUrl = j.optString("cameraSnapshotUrl", "");
+                cfg.cameraAuthHeader = j.optString("cameraAuthHeader", "");
+                cfg.cameraRefreshMs = Math.max(350, Math.min(10000, j.optInt("cameraRefreshMs", 1000)));
+                String ccm = j.optString("cameraCropMode", "fill").trim().toLowerCase(java.util.Locale.US);
+                cfg.cameraCropMode = "fit".equals(ccm) ? "fit" : "fill";
                 cfg.otaAutoCheck = j.optBoolean("otaAutoCheck", true);
                 cfg.otaAutoInstall = j.optBoolean("otaAutoInstall", true);
                 cfg.otaCheckHour = Math.max(0, Math.min(23, j.optInt("otaCheckHour", 3)));
@@ -483,6 +501,9 @@ public final class HearthConfig {
             j.put("mqttPassword", mqttPassword);
             j.put("musicWebhookUrl", musicWebhookUrl);
             j.put("musicWebhookToken", musicWebhookToken);
+            j.put("cameraStreamUrl", cameraStreamUrl);
+            j.put("cameraSnapshotUrl", cameraSnapshotUrl);
+            j.put("cameraAuthHeader", cameraAuthHeader);
             j.put("otaManifestUrl", otaManifestUrl);
         } catch (Exception ignored) {
         }
@@ -560,6 +581,13 @@ public final class HearthConfig {
             j.put("musicWebhookUrl", stripUrlCredentials(musicWebhookUrl));
             j.put("musicWebhookTokenSet", musicWebhookToken != null && !musicWebhookToken.isEmpty());
             j.put("castDefaultStreamUrl", stripUrlCredentials(castDefaultStreamUrl));
+            j.put("mediaTabMode", mediaTabMode);
+            j.put("cameraName", cameraName);
+            j.put("cameraStreamUrl", stripUrlCredentials(cameraStreamUrl));
+            j.put("cameraSnapshotUrl", stripUrlCredentials(cameraSnapshotUrl));
+            j.put("cameraAuthSet", cameraAuthHeader != null && !cameraAuthHeader.isEmpty());
+            j.put("cameraRefreshMs", cameraRefreshMs);
+            j.put("cameraCropMode", cameraCropMode);
             j.put("otaAutoCheck", otaAutoCheck);
             j.put("otaAutoInstall", otaAutoInstall);
             j.put("otaCheckHour", otaCheckHour);

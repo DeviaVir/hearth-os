@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
@@ -82,6 +84,7 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     public interface UiListener {
         void onSnapshot(UiSnapshot snapshot);
+        void onCameraFrame(Bitmap frame, CameraStreamClient.CameraSnapshot camSnap);
     }
 
     /** Immutable snapshot safe to hand directly to PanelView on the Android UI thread. */
@@ -145,6 +148,13 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final int memAvailableMb;
         public final int appPssMb;
         public final boolean maintenanceSafeOff;
+        public final String mediaTabMode;
+        public final String cameraName;
+        public final boolean cameraConfigured;
+        public final String cameraCropMode;
+        public final CameraStreamClient.CameraSnapshot cameraSnap;
+        public final boolean cameraRingActive;
+        public final long cameraRingSeq;
 
         public UiSnapshot(
                 long seq, String roomName, String mode, String preset, ThermostatEngine.Decision decision,
@@ -168,7 +178,9 @@ public final class ThermostatService extends Service implements SensorEventListe
                 boolean proximityWakeEnabled, boolean proximitySensorPresent,
                 boolean otaAutoCheck, boolean otaAutoInstall, boolean otaSilentCapable, int otaCheckHour,
                 boolean adbWifiEnabled, int adbWifiRemainingSec,
-                int memTotalMb, int memAvailableMb, int appPssMb, boolean maintenanceSafeOff) {
+                int memTotalMb, int memAvailableMb, int appPssMb, boolean maintenanceSafeOff,
+                String mediaTabMode, String cameraName, boolean cameraConfigured, String cameraCropMode,
+                CameraStreamClient.CameraSnapshot cameraSnap, boolean cameraRingActive, long cameraRingSeq) {
             this.seq = seq;
             this.roomName = roomName;
             this.mode = mode;
@@ -228,6 +240,13 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.memAvailableMb = memAvailableMb;
             this.appPssMb = appPssMb;
             this.maintenanceSafeOff = maintenanceSafeOff;
+            this.mediaTabMode = "camera".equals(mediaTabMode) ? "camera" : "audio";
+            this.cameraName = (cameraName == null || cameraName.isEmpty()) ? "Doorbell" : cameraName;
+            this.cameraConfigured = cameraConfigured;
+            this.cameraCropMode = "fit".equals(cameraCropMode) ? "fit" : "fill";
+            this.cameraSnap = cameraSnap != null ? cameraSnap : CameraStreamClient.CameraSnapshot.idle();
+            this.cameraRingActive = cameraRingActive;
+            this.cameraRingSeq = cameraRingSeq;
         }
     }
 
@@ -261,6 +280,7 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     private volatile HueBridgeClient hueClient;
     private volatile CastClient castClient;
+    private volatile CameraStreamClient cameraClient;
     private volatile MqttLocalClient mqttClient;
     private volatile UiListener uiListener;
 
@@ -332,6 +352,11 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile long adbWifiUntilMonoMs = 0L;
     private volatile HardwareHal.MemInfo lastMemInfo = null;
     private volatile int lastAppPssMb = 0;
+    private volatile CameraStreamClient.CameraSnapshot lastCameraSnap = CameraStreamClient.CameraSnapshot.idle();
+    private final AtomicReference<Bitmap> latestCameraBitmap = new AtomicReference<>(null);
+    private volatile boolean cameraTabVisible = false;
+    private volatile long cameraRingUntilMonoMs = 0L;
+    private final AtomicLong cameraRingSeq = new AtomicLong(0L);
 
     @Override
     public void onCreate() {
@@ -495,6 +520,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 reinitHueClient();
                 reinitMqttClient();
                 reinitCastClient();
+                reinitCameraClient();
             }
         });
 
@@ -810,8 +836,15 @@ public final class ThermostatService extends Service implements SensorEventListe
             if (st.targetBacklight >= 0) {
                 hal.setBacklight(st.targetBacklight);
             }
+            if (sleeping || screenOff) {
+                syncCameraActiveState();
+            }
         }
         wasInNightHours = nowNight;
+        if (cameraRingUntilMonoMs > 0L && nowMonoMs >= cameraRingUntilMonoMs) {
+            cameraRingUntilMonoMs = 0L;
+            syncCameraActiveState();
+        }
 
         // Daily staggered auto-OTA check (and silent install when granted INSTALL_PACKAGES in /system/priv-app)
         int dayKey = calNow.get(Calendar.YEAR) * 1000 + calNow.get(Calendar.DAY_OF_YEAR);
@@ -924,7 +957,14 @@ public final class ThermostatService extends Service implements SensorEventListe
                 lastMemInfo != null ? lastMemInfo.totalMb : 0,
                 lastMemInfo != null ? lastMemInfo.availableMb : 0,
                 lastAppPssMb,
-                maintenanceSafeOff);
+                maintenanceSafeOff,
+                cfg.mediaTabMode,
+                cfg.cameraName,
+                isCameraConfigured(),
+                cfg.cameraCropMode,
+                lastCameraSnap,
+                isCameraRingActive(),
+                cameraRingSeq.get());
         lastSnapshot.set(snap);
         UiListener l = uiListener;
         if (l != null) {
@@ -987,6 +1027,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         autoSleptByNightHours = false;
         proximityPeekUntilMonoMs = 0L;
         hal.setBacklight(cfg.nightHoursBacklight);
+        syncCameraActiveState();
         publishUiSnapshot();
     }
 
@@ -999,6 +1040,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         // Bedroom safety: dim wake during night hours or dark room (lux <= threshold)
         boolean dimWake = inNightHours || (!Float.isNaN(lastLux) && lastLux <= cfg.nightLuxThreshold);
         hal.setBacklight(dimWake ? cfg.nightWakeBrightness : cfg.activeBrightness);
+        syncCameraActiveState();
         publishUiSnapshot();
     }
 
@@ -1314,6 +1356,132 @@ public final class ThermostatService extends Service implements SensorEventListe
             hideReturnOverlay();
         } else if (!stopped) {
             showReturnOverlay();
+        }
+        syncCameraActiveState();
+    }
+
+    public void setCameraTabVisible(boolean visible) {
+        if (cameraTabVisible != visible) {
+            cameraTabVisible = visible;
+            syncCameraActiveState();
+        }
+    }
+
+    public Bitmap getLatestCameraBitmap() {
+        return latestCameraBitmap.get();
+    }
+
+    public void toggleMediaTabMode() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.mediaTabMode = "camera".equals(cfg.mediaTabMode) ? "audio" : "camera";
+                if (!"camera".equals(cfg.mediaTabMode)) {
+                    cameraRingUntilMonoMs = 0L;
+                }
+                cfg.saveAtomic(cfgFile);
+                syncCameraActiveState();
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void toggleCameraCropMode() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                cfg.cameraCropMode = "fit".equals(cfg.cameraCropMode) ? "fill" : "fit";
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
+    }
+
+    public void refreshCameraStream() {
+        CameraStreamClient cc = cameraClient;
+        if (cc != null) {
+            syncCameraActiveState();
+            cc.requestRefresh();
+        }
+    }
+
+    public void dismissCameraRing() {
+        cameraRingUntilMonoMs = 0L;
+        syncCameraActiveState();
+        publishUiSnapshot();
+    }
+
+    private boolean isCameraConfigured() {
+        if (cfg == null) return false;
+        return (cfg.cameraStreamUrl != null && !cfg.cameraStreamUrl.trim().isEmpty())
+                || (cfg.cameraSnapshotUrl != null && !cfg.cameraSnapshotUrl.trim().isEmpty());
+    }
+
+    private boolean isCameraRingActive() {
+        return cameraRingUntilMonoMs > 0L && SystemClock.elapsedRealtime() < cameraRingUntilMonoMs;
+    }
+
+    private void reinitCameraClient() {
+        CameraStreamClient cc = cameraClient;
+        if (cc == null) {
+            cc = new CameraStreamClient(new CameraStreamClient.Listener() {
+                @Override
+                public void onJpegFrame(byte[] jpegBytes, CameraStreamClient.CameraSnapshot snap) {
+                    Bitmap bmp = decodeDownscaledRgb565(jpegBytes, 720);
+                    if (bmp == null) return;
+                    latestCameraBitmap.set(bmp);
+                    lastCameraSnap = snap;
+                    UiListener l = uiListener;
+                    if (l != null) {
+                        l.onCameraFrame(bmp, snap);
+                    }
+                }
+
+                @Override
+                public void onCameraStatus(CameraStreamClient.CameraSnapshot snap) {
+                    lastCameraSnap = snap;
+                    publishUiSnapshot();
+                }
+            });
+            cameraClient = cc;
+        }
+        cc.configure(cfg.cameraStreamUrl, cfg.cameraSnapshotUrl, cfg.cameraAuthHeader, cfg.cameraRefreshMs);
+        syncCameraActiveState();
+    }
+
+    private void syncCameraActiveState() {
+        CameraStreamClient cc = cameraClient;
+        if (cc == null || cfg == null) return;
+        boolean want = !stopped && panelForeground && !sleeping && !screenOff
+                && "camera".equals(cfg.mediaTabMode)
+                && (cameraTabVisible || isCameraRingActive());
+        cc.setActive(want);
+        if (!want) {
+            latestCameraBitmap.set(null);
+        }
+    }
+
+    private static Bitmap decodeDownscaledRgb565(byte[] jpegBytes, int maxDimPx) {
+        if (jpegBytes == null || jpegBytes.length < 4) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, bounds);
+            int w = bounds.outWidth;
+            int h = bounds.outHeight;
+            if (w <= 0 || h <= 0) return null;
+            int sample = 1;
+            int maxSide = Math.max(w, h);
+            while ((maxSide / sample) > maxDimPx * 2) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            opts.inDither = false;
+            return BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, opts);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -2233,6 +2401,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("ota_auto_check", cfg.otaAutoCheck);
                     j.put("ota_auto_install", cfg.otaAutoInstall);
                     j.put("ota_check_hour", cfg.otaCheckHour);
+                    j.put("media_tab_mode", cfg.mediaTabMode);
+                    j.put("camera", buildCameraStatusJson());
                     j.put("adb_wifi", buildAdbWifiStatusJson(false));
                     j.put("memory", buildMemoryStatsJson());
                 } catch (Exception ignored) {
@@ -2483,10 +2653,66 @@ public final class ThermostatService extends Service implements SensorEventListe
                                 String cp = patch.optString("castPresets", "").trim();
                                 if (cp.length() <= 120) cfg.castPresets = cp;
                             }
+                            boolean cameraChanged = false;
+                            if (patch.has("mediaTabMode")) {
+                                String mm = patch.optString("mediaTabMode", "audio").trim().toLowerCase(java.util.Locale.US);
+                                String norm = "camera".equals(mm) ? "camera" : "audio";
+                                if (!norm.equals(cfg.mediaTabMode)) {
+                                    cfg.mediaTabMode = norm;
+                                    if (!"camera".equals(norm)) cameraRingUntilMonoMs = 0L;
+                                    cameraChanged = true;
+                                }
+                            }
+                            if (patch.has("cameraName")) {
+                                String cn = patch.optString("cameraName", "Doorbell").trim();
+                                if (!cn.isEmpty()) {
+                                    cfg.cameraName = cn.length() > 32 ? cn.substring(0, 32) : cn;
+                                }
+                            }
+                            if (patch.has("cameraStreamUrl")) {
+                                String su = patch.optString("cameraStreamUrl", "").trim();
+                                if (su.isEmpty() || CameraStreamClient.isAllowedLanCameraUrl(su)) {
+                                    if (!su.equals(cfg.cameraStreamUrl)) {
+                                        cfg.cameraStreamUrl = su;
+                                        cameraChanged = true;
+                                    }
+                                }
+                            }
+                            if (patch.has("cameraSnapshotUrl")) {
+                                String sn = patch.optString("cameraSnapshotUrl", "").trim();
+                                if (sn.isEmpty() || CameraStreamClient.isAllowedLanCameraUrl(sn)) {
+                                    if (!sn.equals(cfg.cameraSnapshotUrl)) {
+                                        cfg.cameraSnapshotUrl = sn;
+                                        cameraChanged = true;
+                                    }
+                                }
+                            }
+                            if (patch.optBoolean("clearCameraAuth", false)) {
+                                cfg.cameraAuthHeader = "";
+                                cameraChanged = true;
+                            } else if (patch.has("cameraAuthHeader")) {
+                                String ah = patch.optString("cameraAuthHeader", "").trim();
+                                if (ah.length() <= 512 && !ah.equals(cfg.cameraAuthHeader)) {
+                                    cfg.cameraAuthHeader = ah;
+                                    cameraChanged = true;
+                                }
+                            }
+                            if (patch.has("cameraRefreshMs")) {
+                                int rms = Math.max(350, Math.min(10000, patch.optInt("cameraRefreshMs", cfg.cameraRefreshMs)));
+                                if (rms != cfg.cameraRefreshMs) {
+                                    cfg.cameraRefreshMs = rms;
+                                    cameraChanged = true;
+                                }
+                            }
+                            if (patch.has("cameraCropMode")) {
+                                String cm = patch.optString("cameraCropMode", "fill").trim().toLowerCase(java.util.Locale.US);
+                                cfg.cameraCropMode = "fit".equals(cm) ? "fit" : "fill";
+                            }
                             boolean saved = cfg.saveAtomic(cfgFile);
                             if (hueChanged) reinitHueClient();
                             if (mqttChanged) reinitMqttClient();
                             if (castChanged) reinitCastClient();
+                            if (cameraChanged) reinitCameraClient();
                             publishUiSnapshot();
                             return saved;
                         }
@@ -2686,6 +2912,45 @@ public final class ThermostatService extends Service implements SensorEventListe
                     return true;
                 }
                 return false;
+            }
+
+            @Override
+            public JSONObject onCameraCommand(final JSONObject cmd) {
+                String action = cmd.optString("action", "status").trim().toLowerCase(java.util.Locale.US);
+                if ("ring".equals(action)) {
+                    int durationSec = Math.max(5, Math.min(120, cmd.optInt("durationSec", 30)));
+                    boolean forceWake = cmd.optBoolean("forceWake", true);
+                    cameraRingUntilMonoMs = SystemClock.elapsedRealtime() + durationSec * 1000L;
+                    cameraRingSeq.incrementAndGet();
+                    if (forceWake || !inNightHours) {
+                        wakeFromSleep();
+                        returnToPanel();
+                    }
+                    syncCameraActiveState();
+                    CameraStreamClient cc = cameraClient;
+                    if (cc != null) cc.requestRefresh();
+                    publishUiSnapshot();
+                } else if ("dismiss".equals(action)) {
+                    dismissCameraRing();
+                } else if ("refresh".equals(action)) {
+                    refreshCameraStream();
+                } else if ("crop".equals(action)) {
+                    String mode = cmd.optString("mode", "").trim().toLowerCase(java.util.Locale.US);
+                    if ("fit".equals(mode) || "fill".equals(mode)) {
+                        final String targetMode = mode;
+                        opsExec.execute(new Runnable() {
+                            @Override public void run() {
+                                if (cfg.configCorrupt) return;
+                                cfg.cameraCropMode = targetMode;
+                                cfg.saveAtomic(cfgFile);
+                                publishUiSnapshot();
+                            }
+                        });
+                    } else {
+                        toggleCameraCropMode();
+                    }
+                }
+                return buildCameraStatusJson();
             }
 
             @Override
@@ -2890,6 +3155,39 @@ public final class ThermostatService extends Service implements SensorEventListe
         return buildAdbWifiStatusJson(true);
     }
 
+    private JSONObject buildCameraStatusJson() {
+        CameraStreamClient cc = cameraClient;
+        CameraStreamClient.CameraSnapshot cs = cc != null ? cc.getSnapshot() : lastCameraSnap;
+        long ringRem = 0L;
+        if (cameraRingUntilMonoMs > 0L) {
+            ringRem = Math.max(0L, (cameraRingUntilMonoMs - SystemClock.elapsedRealtime() + 999L) / 1000L);
+        }
+        long frameAge = -1L;
+        if (cs.lastFrameMonoMs > 0L) {
+            frameAge = Math.max(0L, ((System.nanoTime() / 1_000_000L) - cs.lastFrameMonoMs) / 1000L);
+        }
+        JSONObject j = new JSONObject();
+        try {
+            j.put("ok", true);
+            j.put("mode_enabled", "camera".equals(cfg.mediaTabMode));
+            j.put("name", cfg.cameraName);
+            j.put("configured", isCameraConfigured());
+            j.put("auth_configured", cfg.cameraAuthHeader != null && !cfg.cameraAuthHeader.isEmpty());
+            j.put("active", cs.active);
+            j.put("streaming", cs.streaming);
+            j.put("stream_mode", cs.mode);
+            j.put("fps", Math.round(cs.fps * 10.0) / 10.0);
+            j.put("frame_seq", cs.frameSeq);
+            j.put("frame_age_sec", frameAge < 0L ? JSONObject.NULL : frameAge);
+            j.put("last_error", cs.lastError);
+            j.put("crop_mode", cfg.cameraCropMode);
+            j.put("ring_active", ringRem > 0L);
+            j.put("ring_remaining_sec", ringRem);
+        } catch (Exception ignored) {
+        }
+        return j;
+    }
+
     private JSONObject buildAdbWifiStatusJson(boolean probeLive) {
         boolean listening = probeLive ? HardwareHal.isLocalTcpPortOpen(5555, 150) : adbWifiEnabled;
         if (probeLive) {
@@ -2999,6 +3297,9 @@ public final class ThermostatService extends Service implements SensorEventListe
         if (hc != null) hc.stopEventStream();
         CastClient cc = castClient;
         if (cc != null) cc.stop();
+        CameraStreamClient cam = cameraClient;
+        if (cam != null) cam.shutdown();
+        latestCameraBitmap.set(null);
         MqttLocalClient mc = mqttClient;
         if (mc != null) mc.close();
 

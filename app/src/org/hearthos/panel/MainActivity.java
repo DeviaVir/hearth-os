@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.provider.Settings;
@@ -114,6 +115,13 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
         }
     }
 
+    @Override
+    public void onCameraFrame(Bitmap frame, CameraStreamClient.CameraSnapshot camSnap) {
+        if (panelView != null) {
+            panelView.postCameraFrame(frame, camSnap);
+        }
+    }
+
     @Override public void onSetTarget(double targetC) { if (service != null) service.setTarget(targetC); }
     @Override public void onDeltaTarget(double deltaC) { if (service != null) service.deltaEffectiveTarget(deltaC); }
     @Override public void onSelectPreset(String preset) { if (service != null) service.selectPreset(preset); }
@@ -152,6 +160,11 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onOtaButtonTap() { if (service != null) service.onOtaButtonTap(); }
     @Override public void onToggleAutoOta() { if (service != null) service.toggleAutoOta(); }
     @Override public void onToggleAdbWifi() { if (service != null) service.toggleAdbWifi(); }
+    @Override public void onToggleMediaTabMode() { if (service != null) service.toggleMediaTabMode(); }
+    @Override public void onToggleCameraCropMode() { if (service != null) service.toggleCameraCropMode(); }
+    @Override public void onRefreshCamera() { if (service != null) service.refreshCameraStream(); }
+    @Override public void onDismissCameraRing() { if (service != null) service.dismissCameraRing(); }
+    @Override public void onCameraTabVisibilityChanged(boolean visible) { if (service != null) service.setCameraTabVisible(visible); }
     @Override public void onRotateApiToken() { if (service != null) service.rotateApiToken(); }
 
     @Override

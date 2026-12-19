@@ -242,6 +242,7 @@
         </div>
 
         <div id="view-music" class="view playing">
+          <div id="audio-pane" style="display:flex;flex-direction:column;justify-content:space-between;flex:1;">
           <div style="text-align:center;margin-top:34px;">
             <div style="font-size:36px;font-weight:700;" id="cast-title">Midnight City</div>
             <div style="font-size:20px;color:var(--sub);margin-top:8px;" id="cast-artist">M83 · YouTube Music</div>
@@ -259,6 +260,23 @@
             <button class="cap-btn active">Chill Mix</button>
             <button class="cap-btn">Focus</button>
             <button class="cap-btn">Morning</button>
+          </div>
+          </div>
+          <div id="camera-pane" style="display:none;flex-direction:column;gap:14px;flex:1;">
+            <div id="cam-frame" style="flex:1;position:relative;border-radius:26px;border:1.5px solid var(--rim);background:radial-gradient(circle at 50% 35%, #233042 0%, #0f141d 70%, #080a0f 100%);overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;">
+              <div id="cam-badge" style="position:absolute;top:14px;right:14px;padding:6px 14px;border-radius:18px;background:rgba(11,13,18,.78);border:1px solid var(--rim);font-size:13px;font-weight:700;letter-spacing:.06em;display:flex;align-items:center;gap:8px;">
+                <span id="cam-dot" style="width:8px;height:8px;border-radius:50%;background:#5cd6a8;display:inline-block;"></span>
+                <span id="cam-status">LIVE · 12 fps</span>
+              </div>
+              <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#9fb4ce" stroke-width="1.6" style="opacity:.85;"><rect x="2" y="6" width="14" height="12" rx="3"/><polygon points="16,10 22,7 22,17 16,14"/><circle cx="8.5" cy="12" r="2.2" fill="#9fb4ce"/></svg>
+              <div id="cam-title" style="font-size:24px;font-weight:700;margin-top:14px;">Doorbell · Front Entry</div>
+              <div id="cam-sub" style="font-size:15px;color:var(--sub);margin-top:6px;">Local LAN MJPEG / JPEG Stream (Zero Cloud)</div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+              <button class="sim-btn" style="padding:14px;border-radius:22px;font-weight:700;" onclick="camCmd('refresh')">Refresh</button>
+              <button id="cam-crop-btn" class="sim-btn" style="padding:14px;border-radius:22px;font-weight:700;" onclick="camCmd('crop')">Frame: Fill</button>
+              <button id="cam-close-btn" class="sim-btn" style="padding:14px;border-radius:22px;font-weight:700;" onclick="camCloseAction()">Climate</button>
+            </div>
           </div>
         </div>
 
@@ -279,13 +297,13 @@
             <div class="light-card">
               <div class="light-body">
                 <div class="tile-title">Signed OTA</div>
-                <div id="ota-sub" class="tile-sub">v0.7.0 · Ed25519 verified</div>
+                <div id="ota-sub" class="tile-sub">v0.8.0 · Ed25519 verified</div>
               </div>
             </div>
-            <div class="light-card">
+            <div class="light-card" onclick="toggleMediaTabMode()" style="cursor:pointer;">
               <div class="light-body">
-                <div class="tile-title">Home Assistant</div>
-                <div id="ha-sub" class="tile-sub">Local MQTT auto-discovery</div>
+                <div class="tile-title">Tab 3 Mode</div>
+                <div id="media-mode-sub" class="tile-sub">Audio (Google Cast)</div>
               </div>
             </div>
           </div>
@@ -301,8 +319,8 @@
             Lights
           </button>
           <button id="tab-music" class="tab" onclick="switchTab('music')">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="18" cy="16" r="3" fill="currentColor"/></svg>
-            Music
+            <span id="tab-music-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="18" cy="16" r="3" fill="currentColor"/></svg></span>
+            <span id="tab-music-label">Music</span>
           </button>
           <button id="tab-sys" class="tab" onclick="switchTab('sys')">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M4.2 6l2.6 1.5M17.2 16.5l2.6 1.5M4.2 18l2.6-1.5M17.2 7.5l2.6-1.5"/></svg>
@@ -331,6 +349,10 @@
       <button class="sim-btn" onclick="toggleBle()">Toggle BLE Sensor</button>
       <button class="sim-btn" onclick="pairHue()">Hue Link + Pair</button>
     </div>
+    <div class="ctrl-row">
+      <button class="sim-btn" onclick="toggleMediaTabMode()">Toggle Audio / Camera</button>
+      <button class="sim-btn" onclick="ringDoorbell()">Ring Doorbell</button>
+    </div>
     <div id="sim-debug" class="mono">Connecting...</div>
   </div>
 
@@ -342,6 +364,21 @@ const CAST_TRACKS = [
   ['Nights', 'Frank Ocean · Blonde'],
   ['Breathe Deeper', 'Tame Impala · The Slow Rush'],
 ];
+function camCmd(action, extra) {
+  post('/api/camera', Object.assign({action}, extra || {}));
+}
+function toggleMediaTabMode() {
+  const next = (latest && latest.media_tab_mode === 'camera') ? 'audio' : 'camera';
+  camCmd('mode', {mediaTabMode: next});
+}
+function ringDoorbell() {
+  camCmd('ring');
+  switchTab('music');
+}
+function camCloseAction() {
+  if (latest && latest.camera && latest.camera.ring_active) camCmd('dismiss');
+  else switchTab('thermo');
+}
 let castIdx = 0;
 let castPlaying = true;
 function castToggle() {
@@ -501,7 +538,22 @@ function render(st) {
   night.classList.toggle('heating', heating);
   night.textContent = fault ? cur + ' · FAILSAFE' : paused ? cur + ' · PAUSED' : cur;
   document.getElementById('relay-sub').textContent = `${hal.relay0_on ? 'ON' : 'OFF'} · red_enable=${hal.relay0_on ? 1 : 0}`;
-  document.getElementById('ha-sub').textContent = `${st.mqtt.discovery_count} HA entities published`;
+  const isCam = st.media_tab_mode === 'camera';
+  document.getElementById('media-mode-sub').textContent = isCam ? 'Video (Doorbell Camera)' : 'Audio (Google Cast)';
+  document.getElementById('audio-pane').style.display = isCam ? 'none' : 'flex';
+  document.getElementById('camera-pane').style.display = isCam ? 'flex' : 'none';
+  document.getElementById('tab-music-label').textContent = isCam ? 'Camera' : 'Music';
+  document.getElementById('tab-music-icon').innerHTML = isCam
+    ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="14" height="12" rx="3"/><polygon points="16,10 22,7 22,17 16,14"/><circle cx="8.5" cy="12" r="2" fill="currentColor"/></svg>'
+    : '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="18" cy="16" r="3" fill="currentColor"/></svg>';
+  if (st.camera) {
+    const ring = !!st.camera.ring_active;
+    document.getElementById('cam-frame').style.borderColor = ring ? '#ffa640' : 'var(--rim)';
+    document.getElementById('cam-status').textContent = ring ? 'DOORBELL' : `LIVE · ${Math.round(st.camera.fps || 12)} fps`;
+    document.getElementById('cam-dot').style.background = ring ? '#ffa640' : '#5cd6a8';
+    document.getElementById('cam-crop-btn').textContent = st.camera.crop_mode === 'fit' ? 'Frame: Fit' : 'Frame: Fill';
+    document.getElementById('cam-close-btn').textContent = ring ? 'Dismiss' : 'Climate';
+  }
 
   const tiles = document.getElementById('hue-tiles');
   tiles.innerHTML = st.hue.lights.map(l => `

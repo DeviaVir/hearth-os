@@ -42,12 +42,21 @@ class HearthSimRuntime:
         self.ble_enabled = True
         self.night_mode_lux_threshold = 8.0
         self.ota_status = {
-            "version": "0.2.0",
+            "version": "0.8.0",
             "channel": "github-releases",
-            "auto_check": False,
+            "auto_check": True,
             "manifest_url": "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json",
             "signature_verified": True,
             "boot_health": "healthy",
+        }
+        self.media_tab_mode = "audio"
+        self.camera = {
+            "name": "Doorbell",
+            "configured": True,
+            "streaming": True,
+            "fps": 12.0,
+            "crop_mode": "fill",
+            "ring_active": False,
         }
         self._ws_clients: List[WebSocket] = []
 
@@ -97,6 +106,8 @@ class HearthSimRuntime:
             "hue": self.hue.snapshot(),
             "mqtt": self.mqtt.snapshot(),
             "ota": self.ota_status,
+            "media_tab_mode": self.media_tab_mode,
+            "camera": self.camera,
             "night_mode": night_mode,
         }
 
@@ -180,6 +191,25 @@ def create_app(sysfs_root: Optional[Path] = None) -> FastAPI:
     async def step_sim(body: dict):
         dt = float(body.get("seconds", 60))
         st = rt.tick(dt)
+        await rt.broadcast()
+        return st
+
+    @app.post("/api/camera")
+    async def camera_cmd(body: dict):
+        action = str(body.get("action", "status")).lower()
+        if action == "mode":
+            m = str(body.get("mediaTabMode", "audio")).lower()
+            rt.media_tab_mode = "camera" if m == "camera" else "audio"
+        elif action == "ring":
+            rt.media_tab_mode = "camera"
+            rt.camera["ring_active"] = True
+            rt.manual_wake_until = rt.sim_time + 30.0
+            rt.hal.set_backlight(150)
+        elif action == "dismiss":
+            rt.camera["ring_active"] = False
+        elif action == "crop":
+            rt.camera["crop_mode"] = "fit" if rt.camera["crop_mode"] == "fill" else "fill"
+        st = rt.state()
         await rt.broadcast()
         return st
 

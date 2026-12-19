@@ -143,7 +143,7 @@ def test_built_apk_signature_and_manifest_contract():
     apk = REPO_ROOT / "dist" / f"hearth-os-panel-v{expected_ver}.apk"
     if not apk.exists():
         pytest.skip("APK not built yet")
-    assert apk.stat().st_size < 300 * 1024, f"APK unexpectedly large: {apk.stat().st_size} B"
+    assert apk.stat().st_size < 360 * 1024, f"APK unexpectedly large: {apk.stat().st_size} B"
     sdk_root = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Android" / "Sdk")))
     sdk = sdk_root / "build-tools" / "34.0.0"
     apksigner = str(sdk / "apksigner")

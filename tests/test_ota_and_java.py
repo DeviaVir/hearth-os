@@ -165,8 +165,8 @@ def test_android_java_classes_cross_language_and_live_protocols(tmp_path: Path):
     fake_apk = tmp_path / "hearth.apk"
     fake_apk.write_bytes(b"hearth-apk-bytes")
     env = build_signed_manifest(
-        version="0.7.0",
-        version_code=700,
+        version="0.8.0",
+        version_code=800,
         apk_path=fake_apk,
         apk_url="http://127.0.0.1/hearth.apk",
         private_key_hex=kp.private_hex,
@@ -350,6 +350,7 @@ public class JSONArray {
             str(src_dir / "OtaManager.java"),
             str(src_dir / "HueBridgeClient.java"),
             str(src_dir / "CastClient.java"),
+            str(src_dir / "CameraStreamClient.java"),
             str(src_dir / "LocalApiServer.java"),
             str(src_dir / "MqttLocalClient.java"),
             str(test_src),
