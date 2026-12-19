@@ -24,8 +24,8 @@ import java.util.Locale;
  */
 public final class CameraStreamClient {
     public static final int MAX_FRAME_BYTES = 2 * 1024 * 1024;
-    private static final int CONNECT_TIMEOUT_MS = 4000;
-    private static final int READ_TIMEOUT_MS = 8000;
+    private static final int CONNECT_TIMEOUT_MS = 5000;
+    private static final int READ_TIMEOUT_MS = 15000; // Allow cold-start RTSP->MJPEG first I-frame (e.g. Comelit/go2rtc)
 
     public static final class CameraSnapshot {
         public final boolean active;
@@ -236,8 +236,7 @@ public final class CameraStreamClient {
                         snapshotFallbackRemaining--;
                     }
                 } else if (active && !shutdown && gen == configGen) {
-                    sleepInterruptible(backoffMs, gen);
-                    backoffMs = Math.min(8000, backoffMs * 2);
+                    throw new IOException("Stream closed (0 frames)");
                 }
             } catch (Exception e) {
                 if (!active || shutdown || gen != configGen) continue;
@@ -290,7 +289,7 @@ public final class CameraStreamClient {
         }
 
         // Single-frame JPEG snapshot (image/jpeg or octet-stream JPEG)
-        byte[] frame = readBoundedAll(bis, MAX_FRAME_BYTES);
+        byte[] frame = trimToJpegStart(readBoundedAll(bis, MAX_FRAME_BYTES));
         if (!isValidJpeg(frame)) {
             throw new IOException("Invalid JPEG frame");
         }
@@ -343,6 +342,7 @@ public final class CameraStreamClient {
             }
 
             if (frame == null) return anyFrame;
+            frame = trimToJpegStart(frame);
             if (isValidJpeg(frame)) {
                 deliverFrame(frame, "mjpeg");
                 anyFrame = true;
@@ -450,15 +450,35 @@ public final class CameraStreamClient {
         return out.toByteArray();
     }
 
+    private static int[] buildKmpLps(byte[] pat) {
+        int[] lps = new int[pat.length];
+        int len = 0;
+        for (int i = 1; i < pat.length; ) {
+            if (pat[i] == pat[len]) {
+                lps[i++] = ++len;
+            } else if (len > 0) {
+                len = lps[len - 1];
+            } else {
+                lps[i++] = 0;
+            }
+        }
+        return lps;
+    }
+
     private static byte[] readUntilBoundary(BufferedInputStream bis, byte[] boundary, int maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(32768);
+        int[] lps = buildKmpLps(boundary);
         int match = 0;
         int b;
         while ((b = bis.read()) != -1) {
+            while (match > 0 && b != (boundary[match] & 0xFF)) {
+                int nextMatch = lps[match - 1];
+                out.write(boundary, 0, match - nextMatch);
+                match = nextMatch;
+            }
             if (b == (boundary[match] & 0xFF)) {
                 match++;
                 if (match == boundary.length) {
-                    // Consume remainder of boundary line
                     readHeaderLine(bis, 128);
                     byte[] raw = out.toByteArray();
                     int end = raw.length;
@@ -469,19 +489,27 @@ public final class CameraStreamClient {
                     return trimmed;
                 }
             } else {
-                if (match > 0) {
-                    out.write(boundary, 0, match);
-                    match = (b == (boundary[0] & 0xFF)) ? 1 : 0;
-                    if (match == 0) out.write(b);
-                } else {
-                    out.write(b);
-                }
-                if (out.size() > maxBytes) {
-                    throw new IOException("Frame too large (>" + maxBytes + " B)");
-                }
+                out.write(b);
+            }
+            if (out.size() > maxBytes) {
+                throw new IOException("Frame too large (>" + maxBytes + " B)");
             }
         }
         return null;
+    }
+
+    private static byte[] trimToJpegStart(byte[] data) {
+        if (data == null || data.length < 4) return data;
+        int maxScan = Math.min(16, data.length - 2);
+        for (int i = 0; i <= maxScan; i++) {
+            if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD8) {
+                if (i == 0) return data;
+                byte[] sliced = new byte[data.length - i];
+                System.arraycopy(data, i, sliced, 0, sliced.length);
+                return sliced;
+            }
+        }
+        return data;
     }
 
     private static byte[] readJpegByMarkers(BufferedInputStream bis, int maxBytes) throws IOException {

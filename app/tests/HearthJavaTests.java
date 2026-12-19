@@ -714,6 +714,20 @@ public final class HearthJavaTests {
                                             os.flush();
                                             Thread.sleep(30);
                                         }
+                                    } else if (reqLine != null && reqLine.contains(" /mjpeg-noclen ")) {
+                                        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--frameboundary\r\n\r\n";
+                                        os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                        for (int i = 0; i < 2; i++) {
+                                            os.write("--frameboundary\r\nContent-Type: image/jpeg\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                            os.write(fakeJpeg);
+                                            os.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                        }
+                                        os.write("--frameboundary--\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                        os.flush();
+                                    } else if (reqLine != null && reqLine.contains(" /empty-mjpeg ")) {
+                                        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--frameboundary\r\n\r\n";
+                                        os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                        os.flush();
                                     } else if (reqLine != null && reqLine.contains(" /snap.jpg ")) {
                                         String hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
                                         os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
@@ -741,27 +755,40 @@ public final class HearthJavaTests {
         camSrvThread.start();
         try {
             final CountDownLatch mjpegFrames = new CountDownLatch(3);
+            final CountDownLatch noClenFrames = new CountDownLatch(2);
+            final CountDownLatch zeroFrameErr = new CountDownLatch(1);
             final CountDownLatch snapFallback = new CountDownLatch(1);
+            final AtomicBoolean countingNoClen = new AtomicBoolean(false);
             CameraStreamClient cam = new CameraStreamClient(new CameraStreamClient.Listener() {
                 @Override
                 public void onJpegFrame(byte[] jpegBytes, CameraStreamClient.CameraSnapshot snap) {
                     if (jpegBytes.length == fakeJpeg.length && "mjpeg".equals(snap.mode)) {
-                        mjpegFrames.countDown();
+                        if (countingNoClen.get()) noClenFrames.countDown();
+                        else mjpegFrames.countDown();
                     } else if (jpegBytes.length == fakeJpeg.length && "snapshot".equals(snap.mode)) {
                         snapFallback.countDown();
                     }
                 }
                 @Override
-                public void onCameraStatus(CameraStreamClient.CameraSnapshot snap) {}
+                public void onCameraStatus(CameraStreamClient.CameraSnapshot snap) {
+                    if ("error".equals(snap.mode) && snap.lastError.contains("0 frames")) {
+                        zeroFrameErr.countDown();
+                    }
+                }
             });
             try {
                 cam.configure("http://127.0.0.1:" + camPort + "/mjpeg", "", "Bearer TEST_CAM_SECRET", 400);
                 cam.setActive(true);
                 check(mjpegFrames.await(5, TimeUnit.SECONDS), "Timed out receiving 3 MJPEG frames");
                 check(sawBearer.get(), "CameraStreamClient must send Authorization Bearer header to LAN host");
-                // Now verify automatic fallback from failing stream URL to snapshot URL
-                cam.configure("http://127.0.0.1:" + camPort + "/fail", "http://127.0.0.1:" + camPort + "/snap.jpg", "Bearer TEST_CAM_SECRET", 400);
-                check(snapFallback.await(5, TimeUnit.SECONDS), "Timed out falling back to JPEG snapshot URL");
+                // Verify no-Content-Length KMP boundary extraction with double-dash boundary header
+                countingNoClen.set(true);
+                cam.configure("http://127.0.0.1:" + camPort + "/mjpeg-noclen", "", "", 400);
+                check(noClenFrames.await(5, TimeUnit.SECONDS), "Timed out receiving 2 boundary-delimited MJPEG frames");
+                // Verify HTTP 200 0-byte multipart stream reports '0 frames' error AND falls back to snapshot URL
+                cam.configure("http://127.0.0.1:" + camPort + "/empty-mjpeg", "http://127.0.0.1:" + camPort + "/snap.jpg", "Bearer TEST_CAM_SECRET", 400);
+                check(zeroFrameErr.await(5, TimeUnit.SECONDS), "Timed out seeing '0 frames' error on 0-byte multipart stream");
+                check(snapFallback.await(5, TimeUnit.SECONDS), "Timed out falling back to JPEG snapshot URL after 0-frame stream");
                 cam.setActive(false);
                 check(!cam.getSnapshot().active, "CameraStreamClient must report active=false after setActive(false)");
             } finally {
