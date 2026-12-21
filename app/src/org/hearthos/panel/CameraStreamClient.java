@@ -292,12 +292,15 @@ public final class CameraStreamClient {
     private void runLoop() {
         int backoffMs = 1000;
         int snapshotFallbackRemaining = 0;
+        int lastGen = -1;
 
         while (!shutdown) {
             String su, sn, ah;
             int rMs, gen;
             synchronized (lock) {
                 while (!shutdown && !active) {
+                    backoffMs = 1000;
+                    snapshotFallbackRemaining = 0;
                     try { lock.wait(500); } catch (InterruptedException ie) {
                         if (shutdown) return;
                     }
@@ -308,6 +311,11 @@ public final class CameraStreamClient {
                 ah = this.authHeader;
                 rMs = this.refreshMs;
                 gen = this.configGen;
+            }
+            if (gen != lastGen) {
+                lastGen = gen;
+                backoffMs = 1000;
+                snapshotFallbackRemaining = 0;
             }
 
             boolean hasStream = !su.isEmpty();
@@ -353,6 +361,10 @@ public final class CameraStreamClient {
                     snapshotFallbackRemaining = 5;
                     sleepInterruptible(400, gen);
                 } else {
+                    if (usingFallbackSnap) {
+                        // Snapshot fallback also failed — bounce back to primary streamUrl on next retry!
+                        snapshotFallbackRemaining = 0;
+                    }
                     sleepInterruptible(backoffMs, gen);
                     backoffMs = Math.min(8000, backoffMs * 2);
                 }

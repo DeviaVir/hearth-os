@@ -683,6 +683,7 @@ public final class HearthJavaTests {
 
         final byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x02, (byte) 0xFF, (byte) 0xD9};
         final AtomicBoolean sawBearer = new AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicInteger flakyStreamHits = new java.util.concurrent.atomic.AtomicInteger(0);
         final java.net.ServerSocket camSrv = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
         final int camPort = camSrv.getLocalPort();
         final AtomicBoolean camSrvStop = new AtomicBoolean(false);
@@ -741,6 +742,19 @@ public final class HearthJavaTests {
                                         os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
                                         os.write(b);
                                         os.flush();
+                                    } else if (reqLine != null && reqLine.contains(" /flaky-mjpeg ")) {
+                                        if (flakyStreamHits.incrementAndGet() == 1) {
+                                            os.write("HTTP/1.1 500 ERR\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                            os.flush();
+                                        } else {
+                                            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+                                            os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                                            String part = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
+                                            os.write(part.getBytes(StandardCharsets.ISO_8859_1));
+                                            os.write(fakeJpeg);
+                                            os.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                                            os.flush();
+                                        }
                                     } else if (reqLine != null && reqLine.contains(" /snap.jpg ")) {
                                         String hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + fakeJpeg.length + "\r\n\r\n";
                                         os.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
@@ -771,12 +785,15 @@ public final class HearthJavaTests {
             final CountDownLatch noClenFrames = new CountDownLatch(2);
             final CountDownLatch zeroFrameErr = new CountDownLatch(1);
             final CountDownLatch snapFallback = new CountDownLatch(1);
+            final CountDownLatch recoveredAfter500 = new CountDownLatch(1);
             final AtomicBoolean countingNoClen = new AtomicBoolean(false);
+            final AtomicBoolean countingRecovery = new AtomicBoolean(false);
             CameraStreamClient cam = new CameraStreamClient(new CameraStreamClient.Listener() {
                 @Override
                 public void onJpegFrame(byte[] jpegBytes, CameraStreamClient.CameraSnapshot snap) {
                     if (jpegBytes.length == fakeJpeg.length && "mjpeg".equals(snap.mode)) {
-                        if (countingNoClen.get()) noClenFrames.countDown();
+                        if (countingRecovery.get()) recoveredAfter500.countDown();
+                        else if (countingNoClen.get()) noClenFrames.countDown();
                         else mjpegFrames.countDown();
                     } else if (jpegBytes.length == fakeJpeg.length && "snapshot".equals(snap.mode)) {
                         snapFallback.countDown();
@@ -802,6 +819,11 @@ public final class HearthJavaTests {
                 cam.configure("http://127.0.0.1:" + camPort + "/empty-mjpeg", "http://127.0.0.1:" + camPort + "/snap.jpg", "Bearer TEST_CAM_SECRET", 400);
                 check(zeroFrameErr.await(5, TimeUnit.SECONDS), "Timed out seeing '0 frames' error on 0-byte multipart stream");
                 check(snapFallback.await(5, TimeUnit.SECONDS), "Timed out falling back to JPEG snapshot URL after 0-frame stream");
+                // Regression (v0.9.1): When stream fails once AND fallback snapshot ALSO returns HTTP 500,
+                // CameraStreamClient must bounce back to primary streamUrl and recover instead of sticking on snapshotUrl!
+                countingRecovery.set(true);
+                cam.configure("http://127.0.0.1:" + camPort + "/flaky-mjpeg", "http://127.0.0.1:" + camPort + "/fail-snap", "Bearer TEST_CAM_SECRET", 400);
+                check(recoveredAfter500.await(6, TimeUnit.SECONDS), "Failed recovering primary MJPEG stream after snapshot fallback HTTP 500");
                 cam.setActive(false);
                 check(!cam.getSnapshot().active, "CameraStreamClient must report active=false after setActive(false)");
             } finally {
