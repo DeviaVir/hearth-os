@@ -42,7 +42,7 @@ class HearthSimRuntime:
         self.ble_enabled = True
         self.night_mode_lux_threshold = 8.0
         self.ota_status = {
-            "version": "0.9.1",
+            "version": "0.10.0",
             "channel": "github-releases",
             "auto_check": True,
             "manifest_url": "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json",
@@ -255,6 +255,26 @@ def create_app(sysfs_root: Optional[Path] = None) -> FastAPI:
     async def hue_scenes(hue_application_key: Optional[str] = Header(None)):
         _check_hue_auth(hue_application_key)
         return {"errors": [], "data": [s.to_clip_v2() for s in rt.hue.scenes.values()]}
+
+    @app.get("/hue/clip/v2/resource/device")
+    async def hue_devices(hue_application_key: Optional[str] = Header(None)):
+        _check_hue_auth(hue_application_key)
+        return {"errors": [], "data": list(rt.hue.devices.values())}
+
+    @app.get("/hue/clip/v2/resource/motion")
+    async def hue_motion(hue_application_key: Optional[str] = Header(None)):
+        _check_hue_auth(hue_application_key)
+        return {"errors": [], "data": list(rt.hue.motion_sensors.values())}
+
+    @app.post("/hue/clip/v2/resource/motion/{motion_id}/trigger")
+    async def hue_trigger_motion(motion_id: str, body: dict, hue_application_key: Optional[str] = Header(None)):
+        _check_hue_auth(hue_application_key)
+        try:
+            res = rt.hue.trigger_motion(motion_id, bool(body.get("motion", True)))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        await rt.broadcast()
+        return res
 
     @app.put("/hue/clip/v2/resource/light/{light_id}")
     async def hue_put_light(light_id: str, body: dict, hue_application_key: Optional[str] = Header(None)):

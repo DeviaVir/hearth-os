@@ -116,6 +116,8 @@ public final class ThermostatService extends Service implements SensorEventListe
         public final List<HueBridgeClient.GroupState> hueGroups;
         public final List<HueBridgeClient.LightState> hueLights;
         public final List<HueBridgeClient.SceneState> hueScenes;
+        public final List<HueBridgeClient.MotionSensorState> hueMotionSensors;
+        public final String hueMotionSensorId;
         public final List<BleBthomeScanner.DiscoveredSensor> bleSensors;
         public final CastClient.MediaSnapshot mediaSnap;
         public final List<CastClient.SpeakerInfo> castSpeakers;
@@ -168,6 +170,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 List<HueBridgeClient.GroupState> hueGroups,
                 List<HueBridgeClient.LightState> hueLights,
                 List<HueBridgeClient.SceneState> hueScenes,
+                List<HueBridgeClient.MotionSensorState> hueMotionSensors,
+                String hueMotionSensorId,
                 List<BleBthomeScanner.DiscoveredSensor> bleSensors,
                 CastClient.MediaSnapshot mediaSnap,
                 List<CastClient.SpeakerInfo> castSpeakers,
@@ -209,6 +213,8 @@ public final class ThermostatService extends Service implements SensorEventListe
             this.hueGroups = Collections.unmodifiableList(new ArrayList<>(hueGroups));
             this.hueLights = Collections.unmodifiableList(new ArrayList<>(hueLights));
             this.hueScenes = Collections.unmodifiableList(new ArrayList<>(hueScenes));
+            this.hueMotionSensors = Collections.unmodifiableList(new ArrayList<>(hueMotionSensors));
+            this.hueMotionSensorId = hueMotionSensorId == null ? "" : hueMotionSensorId;
             this.bleSensors = Collections.unmodifiableList(new ArrayList<>(bleSensors));
             this.mediaSnap = mediaSnap;
             this.castSpeakers = Collections.unmodifiableList(new ArrayList<>(castSpeakers));
@@ -340,6 +346,10 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile List<HueBridgeClient.GroupState> lastHueGroups = Collections.emptyList();
     private volatile List<HueBridgeClient.LightState> lastHueLights = Collections.emptyList();
     private volatile List<HueBridgeClient.SceneState> lastHueScenes = Collections.emptyList();
+    private volatile List<HueBridgeClient.MotionSensorState> lastHueMotionSensors = Collections.emptyList();
+    private final AtomicLong presenceWakeCount = new AtomicLong(0L);
+    private volatile String lastPresenceSource = "";
+    private volatile long lastPresenceWallSec = 0L;
     private final LinkedHashMap<String, CastClient.SpeakerInfo> stickyCastSpeakers = new LinkedHashMap<>();
     private volatile List<CastClient.SpeakerInfo> lastCastSpeakers = Collections.emptyList();
     private volatile CastClient.MediaSnapshot lastMediaSnap =
@@ -827,7 +837,7 @@ public final class ThermostatService extends Service implements SensorEventListe
             // Never blank backlight while user is in external Android Settings / Developer Options / Installer
             lastInteractionMonoMs = nowMonoMs;
         } else {
-            boolean proxPeekActive = !nowNight && cfg.proximityWakeEnabled && nowMonoMs < proximityPeekUntilMonoMs;
+            boolean proxPeekActive = !nowNight && nowMonoMs < proximityPeekUntilMonoMs;
             HearthConfig.SleepTransition st = HearthConfig.evaluateScreenSleep(
                     nowNight, wasInNightHours, sleeping, screenOff, autoSleptByNightHours,
                     idleSec, cfg.sleepTimeoutSec, cfg.screenOffTimeoutSec,
@@ -928,6 +938,8 @@ public final class ThermostatService extends Service implements SensorEventListe
                 lastHueGroups,
                 lastHueLights,
                 lastHueScenes,
+                lastHueMotionSensors,
+                cfg.hueMotionSensorId,
                 bleScanner != null ? bleScanner.getDiscoveredSensors() : Collections.<BleBthomeScanner.DiscoveredSensor>emptyList(),
                 lastMediaSnap,
                 lastCastSpeakers,
@@ -1164,15 +1176,58 @@ public final class ThermostatService extends Service implements SensorEventListe
     }
 
     private void onProximityDetected() {
-        if (!cfg.proximityWakeEnabled || inNightHours || !sleeping) return;
+        if (!cfg.proximityWakeEnabled) return;
+        triggerPresencePeek(Math.max(15, cfg.sleepTimeoutSec), "proximity");
+    }
+
+    /**
+     * Daytime-only dim Time+Temp walk-by peek triggered by Hue Motion SSE, POST /api/presence, or MQTT.
+     * Strictly ignored during Night Hours so the display stays pitch-black at night.
+     * Only wakes into the dim ambient Time+Temp screen (touch is still required for full interactive wake).
+     */
+    public boolean triggerPresencePeek(int durationSec, String source) {
+        if (stopped || cfg == null || inNightHours) return false;
+        int clampedSec = Math.max(10, Math.min(300, durationSec > 0 ? durationSec : cfg.presencePeekSec));
+        lastPresenceSource = source == null ? "api" : source;
+        lastPresenceWallSec = System.currentTimeMillis() / 1000L;
+        if (!sleeping) return true;
         long nowMs = SystemClock.elapsedRealtime();
-        proximityPeekUntilMonoMs = nowMs + (Math.max(15L, cfg.sleepTimeoutSec) * 1000L);
+        proximityPeekUntilMonoMs = nowMs + (clampedSec * 1000L);
+        presenceWakeCount.incrementAndGet();
         if (screenOff) {
             screenOff = false;
             autoSleptByNightHours = false;
             hal.setBacklight(cfg.dimBrightness);
             publishUiSnapshot();
         }
+        return true;
+    }
+
+    public void cycleHueMotionSensor() {
+        opsExec.execute(new Runnable() {
+            @Override public void run() {
+                if (cfg.configCorrupt) return;
+                List<HueBridgeClient.MotionSensorState> sensors = lastHueMotionSensors;
+                if (sensors == null || sensors.isEmpty()) return;
+                String cur = cfg.hueMotionSensorId == null ? "" : cfg.hueMotionSensorId;
+                int curIdx = -1;
+                for (int i = 0; i < sensors.size(); i++) {
+                    if (sensors.get(i).id.equals(cur)) {
+                        curIdx = i;
+                        break;
+                    }
+                }
+                if (curIdx < 0) {
+                    cfg.hueMotionSensorId = sensors.get(0).id;
+                } else if (curIdx + 1 < sensors.size()) {
+                    cfg.hueMotionSensorId = sensors.get(curIdx + 1).id;
+                } else {
+                    cfg.hueMotionSensorId = "";
+                }
+                cfg.saveAtomic(cfgFile);
+                publishUiSnapshot();
+            }
+        });
     }
 
     public void toggleNightHoursEnabled() {
@@ -2251,6 +2306,7 @@ public final class ThermostatService extends Service implements SensorEventListe
         lastHueGroups = Collections.emptyList();
         lastHueLights = Collections.emptyList();
         lastHueScenes = Collections.emptyList();
+        lastHueMotionSensors = Collections.emptyList();
         if (cfg.hueBridgeIp == null || cfg.hueBridgeIp.isEmpty() || cfg.hueAppKey == null || cfg.hueAppKey.isEmpty()) {
             publishUiSnapshot();
             return;
@@ -2258,6 +2314,16 @@ public final class ThermostatService extends Service implements SensorEventListe
         try {
             final HueBridgeClient hc = new HueBridgeClient(cfg.hueBridgeIp, cfg.hueAppKey, cfg.hueCertPinSha256);
             hueClient = hc;
+            hc.setMotionListener(new HueBridgeClient.MotionListener() {
+                @Override
+                public void onHueMotionEvent(HueBridgeClient.MotionSensorState sensor, boolean motionDetected) {
+                    if (hueClient != hc || !motionDetected || sensor == null) return;
+                    String bound = cfg.hueMotionSensorId;
+                    if (bound != null && !bound.isEmpty() && bound.equals(sensor.id)) {
+                        triggerPresencePeek(cfg.presencePeekSec, "hue:" + sensor.name);
+                    }
+                }
+            });
             hc.startEventStream(new HueBridgeClient.Listener() {
                 @Override
                 public void onHueStateUpdated(
@@ -2268,6 +2334,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                     lastHueGroups = groups;
                     lastHueLights = lights;
                     lastHueScenes = scenes;
+                    lastHueMotionSensors = hc.getMotionSensorsSnapshot();
                     huePairStatus = "Connected";
                     publishUiSnapshot();
                 }
@@ -2355,6 +2422,12 @@ public final class ThermostatService extends Service implements SensorEventListe
                                         }
                                     }
                                 });
+                            } else if (topic.equals(prefix + "/presence")) {
+                                String raw = payload == null ? "" : payload.trim().toLowerCase(java.util.Locale.US);
+                                if ("1".equals(raw) || "on".equals(raw) || "true".equals(raw)
+                                        || "motion".equals(raw) || "peek".equals(raw) || raw.contains("\"peek\"")) {
+                                    triggerPresencePeek(cfg.presencePeekSec, "mqtt");
+                                }
                             }
                         } catch (Exception ignored) {
                         }
@@ -2532,6 +2605,11 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("ota_check_hour", cfg.otaCheckHour);
                     j.put("media_tab_mode", cfg.mediaTabMode);
                     j.put("camera", buildCameraStatusJson());
+                    j.put("hue_motion_sensor_id", cfg.hueMotionSensorId);
+                    j.put("presence_peek_sec", cfg.presencePeekSec);
+                    j.put("presence_wake_count", presenceWakeCount.get());
+                    j.put("last_presence_source", lastPresenceSource);
+                    j.put("hue_motion_sensors", buildHueMotionSensorsJson());
                     j.put("adb_wifi", buildAdbWifiStatusJson(false));
                     j.put("memory", buildMemoryStatsJson());
                 } catch (Exception ignored) {
@@ -2585,6 +2663,26 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.has("huePrimaryGroupId")) {
                                 String gid = patch.optString("huePrimaryGroupId", "").trim();
                                 if (gid.length() <= 64) cfg.huePrimaryGroupId = gid;
+                            }
+                            if (patch.has("hueMotionSensorId")) {
+                                String mid = patch.optString("hueMotionSensorId", "").trim();
+                                if (mid.isEmpty()) {
+                                    cfg.hueMotionSensorId = "";
+                                } else if (mid.length() <= 64) {
+                                    // Match by exact UUID or friendly name of a discovered Hue Motion sensor
+                                    String resolved = mid;
+                                    for (HueBridgeClient.MotionSensorState ms : lastHueMotionSensors) {
+                                        if (ms.id.equals(mid) || ms.name.equalsIgnoreCase(mid)) {
+                                            resolved = ms.id;
+                                            break;
+                                        }
+                                    }
+                                    cfg.hueMotionSensorId = resolved;
+                                }
+                            }
+                            if (patch.has("presencePeekSec")) {
+                                int ps = patch.optInt("presencePeekSec", cfg.presencePeekSec);
+                                if (ps >= 10 && ps <= 300) cfg.presencePeekSec = ps;
                             }
                             if (patch.has("hysteresisC")) {
                                 double h = patch.optDouble("hysteresisC", cfg.hysteresisC);
@@ -3231,6 +3329,44 @@ public final class ThermostatService extends Service implements SensorEventListe
             }
 
             @Override
+            public JSONObject onPresenceCommand(final JSONObject cmd) {
+                String action = cmd.optString("action", "status").trim().toLowerCase(java.util.Locale.US);
+                boolean peeked = false;
+                boolean nightBlocked = false;
+                if ("peek".equals(action) || "motion".equals(action)) {
+                    int dur = Math.max(10, Math.min(300, cmd.optInt("durationSec", cfg.presencePeekSec)));
+                    String src = cmd.optString("source", "api").trim();
+                    if (src.isEmpty()) src = "api";
+                    if (src.length() > 32) src = src.substring(0, 32);
+                    nightBlocked = inNightHours;
+                    peeked = triggerPresencePeek(dur, src);
+                }
+                JSONObject out = new JSONObject();
+                try {
+                    long rem = 0L;
+                    if (proximityPeekUntilMonoMs > 0L) {
+                        rem = Math.max(0L, (proximityPeekUntilMonoMs - SystemClock.elapsedRealtime() + 999L) / 1000L);
+                    }
+                    out.put("ok", true);
+                    out.put("action", action);
+                    out.put("peeked", peeked);
+                    out.put("night_blocked", nightBlocked);
+                    out.put("in_night_hours", inNightHours);
+                    out.put("sleeping", sleeping);
+                    out.put("screen_off", screenOff);
+                    out.put("peek_remaining_sec", rem);
+                    out.put("presence_peek_sec", cfg.presencePeekSec);
+                    out.put("presence_wake_count", presenceWakeCount.get());
+                    out.put("last_presence_source", lastPresenceSource);
+                    out.put("last_presence_wall_sec", lastPresenceWallSec);
+                    out.put("bound_hue_motion_id", cfg.hueMotionSensorId);
+                    out.put("hue_motion_sensors", buildHueMotionSensorsJson());
+                } catch (Exception ignored) {
+                }
+                return out;
+            }
+
+            @Override
             public JSONObject onOtaCommand(final JSONObject cmd) throws Exception {
                 final String action = cmd.optString("action", "status").trim().toLowerCase(java.util.Locale.US);
                 final String customUrl = cmd.optString("manifest_url", "").trim();
@@ -3430,6 +3566,25 @@ public final class ThermostatService extends Service implements SensorEventListe
         }
         publishUiSnapshot();
         return buildAdbWifiStatusJson(true);
+    }
+
+    private JSONArray buildHueMotionSensorsJson() {
+        JSONArray arr = new JSONArray();
+        String bound = cfg != null && cfg.hueMotionSensorId != null ? cfg.hueMotionSensorId : "";
+        for (HueBridgeClient.MotionSensorState ms : lastHueMotionSensors) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", ms.id);
+                o.put("owner_device_id", ms.ownerDeviceId);
+                o.put("name", ms.name);
+                o.put("enabled", ms.enabled);
+                o.put("motion", ms.motion);
+                o.put("bound", !bound.isEmpty() && bound.equals(ms.id));
+                arr.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        return arr;
     }
 
     private JSONObject buildCameraStatusJson() {

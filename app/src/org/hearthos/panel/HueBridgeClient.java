@@ -106,8 +106,28 @@ public final class HueBridgeClient {
         }
     }
 
+    public static final class MotionSensorState {
+        public final String id;
+        public final String ownerDeviceId;
+        public final String name;
+        public final boolean enabled;
+        public final boolean motion;
+
+        public MotionSensorState(String id, String ownerDeviceId, String name, boolean enabled, boolean motion) {
+            this.id = id;
+            this.ownerDeviceId = ownerDeviceId == null ? "" : ownerDeviceId;
+            this.name = (name == null || name.trim().isEmpty()) ? id : name.trim();
+            this.enabled = enabled;
+            this.motion = motion;
+        }
+    }
+
     public interface Listener {
         void onHueStateUpdated(List<GroupState> groups, List<LightState> lights, List<SceneState> scenes);
+    }
+
+    public interface MotionListener {
+        void onHueMotionEvent(MotionSensorState sensor, boolean motionDetected);
     }
 
     private final String baseUrl;
@@ -116,6 +136,8 @@ public final class HueBridgeClient {
     private volatile List<GroupState> groups = Collections.emptyList();
     private volatile List<LightState> lights = Collections.emptyList();
     private volatile List<SceneState> scenes = Collections.emptyList();
+    private volatile List<MotionSensorState> motionSensors = Collections.emptyList();
+    private volatile MotionListener motionListener;
     private volatile boolean running = false;
     private volatile HttpURLConnection activeSseConn = null;
     private Thread sseThread;
@@ -160,6 +182,7 @@ public final class HueBridgeClient {
 
     public String getAppKey() { return appKey; }
     public String getPinnedCertSha256() { return pinnedCertSha256; }
+    public void setMotionListener(MotionListener ml) { this.motionListener = ml; }
 
     public String pairWithBridge() throws Exception {
         String resp = request("POST", "/api", "{\"devicetype\":\"hearthos#panel\",\"generateclientkey\":true}");
@@ -233,10 +256,72 @@ public final class HueBridgeClient {
         this.groups = Collections.unmodifiableList(nextGroups);
         this.lights = Collections.unmodifiableList(nextLights);
         this.scenes = Collections.unmodifiableList(nextScenes);
+        this.motionSensors = Collections.unmodifiableList(loadMotionSensors());
 
         if (listener != null) {
             listener.onHueStateUpdated(this.groups, this.lights, this.scenes);
         }
+    }
+
+    private List<MotionSensorState> loadMotionSensors() {
+        List<MotionSensorState> out = new ArrayList<>();
+        try {
+            Map<String, String> deviceNames = new HashMap<>();
+            try {
+                JSONArray devArr = new JSONObject(request("GET", "/clip/v2/resource/device", null)).getJSONArray("data");
+                for (int i = 0; i < devArr.length(); i++) {
+                    JSONObject d = devArr.optJSONObject(i);
+                    if (d == null) continue;
+                    String did = d.optString("id", "");
+                    String dname = d.optJSONObject("metadata") != null
+                            ? d.optJSONObject("metadata").optString("name", "").trim() : "";
+                    if (!did.isEmpty() && !dname.isEmpty()) {
+                        deviceNames.put(did, dname);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            JSONArray mArr = new JSONObject(request("GET", "/clip/v2/resource/motion", null)).getJSONArray("data");
+            for (int i = 0; i < mArr.length(); i++) {
+                JSONObject o = mArr.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id", "").trim();
+                if (id.isEmpty()) continue;
+                String ownerDev = o.optJSONObject("owner") != null
+                        ? o.optJSONObject("owner").optString("rid", "") : "";
+                boolean enabled = o.optBoolean("enabled", true);
+                boolean motion = parseMotionDetected(o, false);
+                String name = deviceNames.get(ownerDev);
+                if (name == null || name.isEmpty()) {
+                    name = "Hue Motion " + id.substring(0, Math.min(6, id.length()));
+                }
+                if (name.length() > 36) name = name.substring(0, 36);
+                out.add(new MotionSensorState(id, ownerDev, name, enabled, motion));
+            }
+            Collections.sort(out, new java.util.Comparator<MotionSensorState>() {
+                @Override
+                public int compare(MotionSensorState a, MotionSensorState b) {
+                    return a.name.compareToIgnoreCase(b.name);
+                }
+            });
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static boolean parseMotionDetected(JSONObject item, boolean fallback) {
+        if (item == null) return fallback;
+        JSONObject m = item.optJSONObject("motion");
+        if (m == null) return fallback;
+        JSONObject report = m.optJSONObject("motion_report");
+        if (report != null && report.has("motion")) {
+            return report.optBoolean("motion", fallback);
+        }
+        if (m.has("motion")) {
+            return m.optBoolean("motion", fallback);
+        }
+        return fallback;
     }
 
     private void loadRoomsOrZones(
@@ -371,6 +456,8 @@ public final class HueBridgeClient {
             List<LightState> nextLights = new ArrayList<>(this.lights);
             List<GroupState> nextGroups = new ArrayList<>(this.groups);
             List<SceneState> nextScenes = new ArrayList<>(this.scenes);
+            List<MotionSensorState> nextMotions = new ArrayList<>(this.motionSensors);
+            List<MotionSensorState> firedMotions = null;
             boolean changed = false;
             for (int i = 0; i < events.length(); i++) {
                 JSONArray items = events.getJSONObject(i).optJSONArray("data");
@@ -411,6 +498,30 @@ public final class HueBridgeClient {
                                 changed = true;
                             }
                         }
+                    } else if ("motion".equals(type) && item.has("motion")) {
+                        boolean detected = parseMotionDetected(item, false);
+                        MotionSensorState matched = null;
+                        for (int k = 0; k < nextMotions.size(); k++) {
+                            MotionSensorState ms = nextMotions.get(k);
+                            if (ms.id.equals(id)) {
+                                boolean en = item.has("enabled") ? item.optBoolean("enabled", ms.enabled) : ms.enabled;
+                                matched = new MotionSensorState(ms.id, ms.ownerDeviceId, ms.name, en, detected);
+                                if (ms.motion != detected || ms.enabled != en) {
+                                    nextMotions.set(k, matched);
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (matched == null && !id.isEmpty()) {
+                            String ownerDev = item.optJSONObject("owner") != null
+                                    ? item.optJSONObject("owner").optString("rid", "") : "";
+                            matched = new MotionSensorState(id, ownerDev, "Hue Motion", true, detected);
+                        }
+                        if (matched != null && detected) {
+                            if (firedMotions == null) firedMotions = new ArrayList<>();
+                            firedMotions.add(matched);
+                        }
                     }
                 }
             }
@@ -418,8 +529,17 @@ public final class HueBridgeClient {
                 this.lights = Collections.unmodifiableList(nextLights);
                 this.groups = Collections.unmodifiableList(nextGroups);
                 this.scenes = Collections.unmodifiableList(nextScenes);
+                this.motionSensors = Collections.unmodifiableList(nextMotions);
                 if (listener != null) {
                     listener.onHueStateUpdated(this.groups, this.lights, this.scenes);
+                }
+            }
+            if (firedMotions != null) {
+                MotionListener ml = this.motionListener;
+                if (ml != null) {
+                    for (MotionSensorState ms : firedMotions) {
+                        ml.onHueMotionEvent(ms, true);
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -429,6 +549,7 @@ public final class HueBridgeClient {
     public List<GroupState> getGroupsSnapshot() { return groups; }
     public List<LightState> getLightsSnapshot() { return lights; }
     public List<SceneState> getScenesSnapshot() { return scenes; }
+    public List<MotionSensorState> getMotionSensorsSnapshot() { return motionSensors; }
 
     private String request(String method, String path, String jsonBody) throws Exception {
         HttpURLConnection conn = openConnection(path, method);

@@ -80,6 +80,8 @@ public final class HearthConfig {
     public volatile String hueAppKey = "";
     public volatile String hueCertPinSha256 = "";
     public volatile String huePrimaryGroupId = "";
+    public volatile String hueMotionSensorId = "";       // Optional Hue CLIP v2 motion resource UUID for daytime walk-by peek
+    public volatile int presencePeekSec = 30;            // How long daytime motion/presence peek lights dim Time+Temp screen (10..300s)
 
     public volatile String mqttHost = "";
     public volatile int mqttPort = 1883;
@@ -441,6 +443,8 @@ public final class HearthConfig {
                 cfg.hueAppKey = j.optString("hueAppKey", "");
                 cfg.hueCertPinSha256 = j.optString("hueCertPinSha256", "");
                 cfg.huePrimaryGroupId = j.optString("huePrimaryGroupId", "");
+                cfg.hueMotionSensorId = j.optString("hueMotionSensorId", "");
+                cfg.presencePeekSec = Math.max(10, Math.min(300, j.optInt("presencePeekSec", 30)));
                 cfg.mqttHost = j.optString("mqttHost", "");
                 cfg.mqttPort = Math.max(1, Math.min(65535, j.optInt("mqttPort", 1883)));
                 cfg.mqttUser = j.optString("mqttUser", "");
@@ -582,6 +586,8 @@ public final class HearthConfig {
             j.put("huePaired", hueAppKey != null && !hueAppKey.isEmpty());
             j.put("hueCertPinned", hueCertPinSha256 != null && !hueCertPinSha256.isEmpty());
             j.put("huePrimaryGroupId", huePrimaryGroupId);
+            j.put("hueMotionSensorId", hueMotionSensorId);
+            j.put("presencePeekSec", presencePeekSec);
             j.put("mqttHost", mqttHost);
             j.put("mqttPort", mqttPort);
             j.put("mqttUserSet", mqttUser != null && !mqttUser.isEmpty());

@@ -464,8 +464,21 @@ public final class HearthJavaTests {
             if (livGrp.resourceId.equals(sc.groupRid)) livScenes++;
         }
         check(livScenes == 1, "Living Room scene filtering must match exactly 1 scene, got " + livScenes);
+        // v0.10.0: Verify Hue CLIP v2 Motion sensor discovery (with friendly names from /device)
+        java.util.List<HueBridgeClient.MotionSensorState> motions = hue.getMotionSensorsSnapshot();
+        check(motions.size() == 2 && "Hallway Motion".equals(motions.get(0).name) && "Office Motion".equals(motions.get(1).name),
+                "Expected 2 sorted Hue Motion sensors, got " + motions.size());
 
         final CountDownLatch sseLatch = new CountDownLatch(1);
+        final CountDownLatch motionSseLatch = new CountDownLatch(1);
+        hue.setMotionListener(new HueBridgeClient.MotionListener() {
+            @Override
+            public void onHueMotionEvent(HueBridgeClient.MotionSensorState sensor, boolean motionDetected) {
+                if (motionDetected && "motion-hallway".equals(sensor.id) && "Hallway Motion".equals(sensor.name)) {
+                    motionSseLatch.countDown();
+                }
+            }
+        });
         hue.startEventStream(new HueBridgeClient.Listener() {
             @Override
             public void onHueStateUpdated(java.util.List<HueBridgeClient.GroupState> g,
@@ -481,6 +494,16 @@ public final class HearthJavaTests {
         Thread.sleep(300);
         hue.recallScene("scene-nightlight");
         check(sseLatch.await(4, TimeUnit.SECONDS), "Timed out waiting for LIVE Hue SSE push update!");
+        // Trigger live Hue Motion SSE event and verify instant callback!
+        HttpURLConnection mc = (HttpURLConnection) new URL(hueBaseUrl + "/clip/v2/resource/motion/motion-hallway/trigger").openConnection();
+        mc.setRequestMethod("POST");
+        mc.setDoOutput(true);
+        mc.setRequestProperty("hue-application-key", pairedKey);
+        mc.setRequestProperty("Content-Type", "application/json");
+        try (OutputStream os = mc.getOutputStream()) { os.write("{\"motion\":true}".getBytes(StandardCharsets.UTF_8)); }
+        check(mc.getResponseCode() == 200, "Mock Hue motion trigger failed");
+        mc.disconnect();
+        check(motionSseLatch.await(4, TimeUnit.SECONDS), "Timed out waiting for LIVE Hue Motion SSE callback!");
         hue.stopEventStream();
 
         // 8. LIVE LocalApiServer: public /api/health, Bearer auth on GET /api/state & /api/config + POST,
@@ -508,6 +531,10 @@ public final class HearthJavaTests {
             public JSONObject onCameraCommand(JSONObject cmd) {
                 String a = cmd.optString("action", "status");
                 return new JSONObject().put("ok", true).put("action", a).put("ring_active", "ring".equals(a));
+            }
+            public JSONObject onPresenceCommand(JSONObject cmd) {
+                String a = cmd.optString("action", "status");
+                return new JSONObject().put("ok", true).put("action", a).put("peeked", "peek".equals(a));
             }
             public JSONObject onOtaCommand(JSONObject cmd) throws Exception {
                 String a = cmd.optString("action", "status");
@@ -575,6 +602,13 @@ public final class HearthJavaTests {
                     "Cross-origin POST /api/camera must return 403");
             check(httpPostCode(base + "/api/camera", "{\"action\":\"ring\",\"durationSec\":30}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
                     "Authenticated POST /api/camera ring must return 200");
+            // Presence peek endpoint requires Bearer auth + same-origin + JSON
+            check(httpPostCode(base + "/api/presence", "{\"action\":\"peek\"}", null, "application/json", null) == 401,
+                    "Unauthenticated POST /api/presence must return 401");
+            check(httpPostCode(base + "/api/presence", "{\"action\":\"peek\"}", "Bearer " + cfg.apiToken, "application/json", "https://evil.example") == 403,
+                    "Cross-origin POST /api/presence must return 403");
+            check(httpPostCode(base + "/api/presence", "{\"action\":\"peek\",\"durationSec\":25}", "Bearer " + cfg.apiToken, "application/json", null) == 200,
+                    "Authenticated POST /api/presence peek must return 200");
             check(redCfg.contains("\"mediaTabMode\":\"camera\"") && redCfg.contains("\"cameraAuthSet\":true")
                     && redCfg.contains("\"haTokenSet\":true") && redCfg.contains("\"cameraProfiles\""),
                     "Redacted config must include mediaTabMode, cameraAuthSet, haTokenSet, and cameraProfiles without leaking tokens");

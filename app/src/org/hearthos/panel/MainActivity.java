@@ -140,6 +140,7 @@ public final class MainActivity extends Activity implements PanelView.UiActions,
     @Override public void onToggleEarlyStart() { if (service != null) service.toggleEarlyStartEnabled(); }
     @Override public void onToggleOpenWindow() { if (service != null) service.toggleOpenWindowEnabled(); }
     @Override public void onToggleProximityWake() { if (service != null) service.toggleProximityWakeEnabled(); }
+    @Override public void onCycleHueMotionSensor() { if (service != null) service.cycleHueMotionSensor(); }
     @Override public void onRefreshCastSpeakers() { if (service != null) service.refreshCastSpeakers(); }
     @Override public void onUserInteraction() { if (service != null) service.recordInteraction(); }
     @Override public void onPairDiscoveredHue(String preferredIp) { if (service != null) service.pairHueBridge(preferredIp); }

@@ -51,6 +51,7 @@ public final class LocalApiServer {
         boolean onMediaCommand(JSONObject cmd);
         boolean onHueCommand(JSONObject cmd);
         JSONObject onCameraCommand(JSONObject cmd);
+        JSONObject onPresenceCommand(JSONObject cmd);
         JSONObject onOtaCommand(JSONObject cmd) throws Exception;
         JSONObject onAdbCommand(JSONObject cmd) throws Exception;
     }
@@ -78,9 +79,12 @@ public final class LocalApiServer {
             + "<button onclick='load()'>Unlock &amp; Refresh</button></div>"
             + "<div class=c><h2>Live Status</h2><pre id=st>Enter token and click Unlock...</pre>"
             + "<button onclick='adj(-0.5)'>−0.5°</button><button onclick='adj(0.5)'>+0.5°</button></div>"
-            + "<div class=c><h2>Philips Hue Bridge v2 (Local LAN)</h2>"
+            + "<div class=c><h2>Philips Hue Bridge v2 (Local LAN) &amp; Walk-By Motion Wake</h2>"
             + "<input id=hueIp placeholder='Hue Bridge IP (e.g. 192.168.1.20)'>"
-            + "<button onclick='pairHue()'>Press Link Button → Pair</button></div>"
+            + "<button onclick='pairHue()'>Press Link Button → Pair</button>"
+            + "<select id=hueMotion style='width:100%;padding:10px;border-radius:10px;border:1px solid #2a3448;background:#090c12;color:#fff;margin:10px 0 6px'>"
+            + "<option value=''>Walk-By Motion Wake: Off (Daytime Time+Temp Peek)</option></select>"
+            + "<input id=peekSec placeholder='Walk-By Peek Duration sec (10-300, default 30)'></div>"
             + "<div class=c><h2>Doorbell &amp; LAN Cameras (Home Assistant Discovery + Multi-Camera)</h2>"
             + "<select id=mediaMode style='width:100%;padding:10px;border-radius:10px;border:1px solid #2a3448;background:#090c12;color:#fff;margin:5px 0 10px'>"
             + "<option value='audio'>Tab 3: Audio (Google Cast / YT Music)</option>"
@@ -130,6 +134,10 @@ public final class LocalApiServer {
             + "S=await r1.json();const C=await(await fetch('/api/config',{headers:hdrs()})).json();"
             + "st.textContent=JSON.stringify(S,null,2);"
             + "hueIp.value=C.hueBridgeIp||'';room.value=C.roomName||'';bleMac.value=C.bleSensorMac||'';"
+            + "peekSec.value=C.presencePeekSec||30;"
+            + "const ms=(S&&Array.isArray(S.hue_motion_sensors))?S.hue_motion_sensors:[];"
+            + "hueMotion.innerHTML='<option value=\"\">Walk-By Motion Wake: Off</option>'+ms.map(m=>'<option value=\"'+esc(m.id)+'\">'+esc(m.name)+(m.enabled?'':' (disabled)')+'</option>').join('');"
+            + "hueMotion.value=C.hueMotionSensorId||'';"
             + "nightStart.value=C.nightStart||'23:00';nightEnd.value=C.nightEnd||'07:09';"
             + "workStart.value=C.workStart||'09:00';workEnd.value=C.workEnd||'18:00';"
             + "workTarget.value=C.workTargetC||21.0;fallTarget.value=C.fallbackTargetC||19.0;"
@@ -138,7 +146,7 @@ public final class LocalApiServer {
             + "mediaMode.value=C.mediaTabMode||'audio';haUrl.value=C.haBaseUrl||'';CAMS=Array.isArray(C.cameraProfiles)?C.cameraProfiles:[];ACT_CAM=C.activeCameraIdx||0;"
             + "if(!CAMS.length&&(C.cameraStreamUrl||C.cameraSnapshotUrl)){CAMS=[{name:C.cameraName||'Doorbell',entityId:'',streamUrl:C.cameraStreamUrl||'',snapshotUrl:C.cameraSnapshotUrl||''}];}renderCams();}"
             + "async function adj(d){await fetch('/api/thermostat',{method:'POST',headers:hdrs(),body:JSON.stringify({delta_c:d})});load();}"
-            + "async function saveCfg(){const p={roomName:room.value,mediaTabMode:mediaMode.value,haBaseUrl:haUrl.value.trim(),cameraProfiles:CAMS,activeCameraIdx:ACT_CAM,nightStart:nightStart.value,nightEnd:nightEnd.value,workStart:workStart.value,workEnd:workEnd.value,workTargetC:parseFloat(workTarget.value||'21'),fallbackTargetC:parseFloat(fallTarget.value||'19'),hueBridgeIp:hueIp.value,bleSensorMac:bleMac.value,mqttHost:mqttHost.value,mqttPort:parseInt(mqttPort.value||'1883',10),castHost:castHost.value,castPort:parseInt(castPort.value||'8009',10),castPresets:castPresets.value,musicWebhookUrl:musicHook.value};"
+            + "async function saveCfg(){const p={roomName:room.value,mediaTabMode:mediaMode.value,haBaseUrl:haUrl.value.trim(),cameraProfiles:CAMS,activeCameraIdx:ACT_CAM,hueMotionSensorId:hueMotion.value,presencePeekSec:parseInt(peekSec.value||'30',10),nightStart:nightStart.value,nightEnd:nightEnd.value,workStart:workStart.value,workEnd:workEnd.value,workTargetC:parseFloat(workTarget.value||'21'),fallbackTargetC:parseFloat(fallTarget.value||'19'),hueBridgeIp:hueIp.value,bleSensorMac:bleMac.value,mqttHost:mqttHost.value,mqttPort:parseInt(mqttPort.value||'1883',10),castHost:castHost.value,castPort:parseInt(castPort.value||'8009',10),castPresets:castPresets.value,musicWebhookUrl:musicHook.value};"
             + "if(mqttUser.value)p.mqttUser=mqttUser.value;if(mqttPass.value)p.mqttPassword=mqttPass.value;if(musicTok.value)p.musicWebhookToken=musicTok.value;if(camAuth.value)p.cameraAuthHeader=camAuth.value;if(haTok.value)p.haToken=haTok.value;"
             + "await fetch('/api/config',{method:'POST',headers:hdrs(),body:JSON.stringify(p)});mqttPass.value='';musicTok.value='';camAuth.value='';haTok.value='';load();}"
             + "async function pairHue(){const r=await(await fetch('/api/hue/pair',{method:'POST',headers:hdrs(),body:JSON.stringify({bridge_ip:hueIp.value})})).json();alert(JSON.stringify(r));load();}"
@@ -366,6 +374,9 @@ public final class LocalApiServer {
                 } else if ("/api/camera".equals(path)) {
                     JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
                     resp = handler.onCameraCommand(j);
+                } else if ("/api/presence".equals(path)) {
+                    JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
+                    resp = handler.onPresenceCommand(j);
                 } else if ("/api/ota".equals(path)) {
                     JSONObject j = body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
                     resp = handler.onOtaCommand(j);

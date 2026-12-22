@@ -57,6 +57,7 @@ public final class PanelView extends View {
         void onToggleEarlyStart();
         void onToggleOpenWindow();
         void onToggleProximityWake();
+        void onCycleHueMotionSensor();
         void onRefreshCastSpeakers();
         void onPairDiscoveredHue(String preferredIp);
         void onToggleHueGroup(String groupId, boolean newState);
@@ -142,7 +143,7 @@ public final class PanelView extends View {
     private String bridgeLabel, bridgeCount, pairLabel, emptyLights, trackSubtitle;
     private String workLabel, fallbackLabel, earlyLabel, sensorTitle, sensorDetail;
     private String bleTitle, bleDetail, bleSecondTitle, bleSecondDetail;
-    private String autoLabel, wifiDetail, adbLabel, mediaModeLabel;
+    private String autoLabel, wifiDetail, adbLabel, mediaModeLabel, motionWakeLabel = "Off";
     private String camHeaderLabel = "Doorbell", camStatusLabel = "Idle", camHintLabel = "", camCropLabel = "Frame: Fill";
     private Bitmap cameraBitmap;
     private long lastCameraRingSeq = 0L;
@@ -247,6 +248,8 @@ public final class PanelView extends View {
             Collections.<HueBridgeClient.GroupState>emptyList(),
             Collections.<HueBridgeClient.LightState>emptyList(),
             Collections.<HueBridgeClient.SceneState>emptyList(),
+            Collections.<HueBridgeClient.MotionSensorState>emptyList(),
+            "",
             Collections.<BleBthomeScanner.DiscoveredSensor>emptyList(),
             CastClient.MediaSnapshot.disconnected("No Speaker", "", 8009),
             Collections.<CastClient.SpeakerInfo>emptyList(),
@@ -610,7 +613,9 @@ public final class PanelView extends View {
         if (settingsSubTab == 1) {
             return old.nightHoursEnabled != snap.nightHoursEnabled || !old.nightStart.equals(snap.nightStart)
                     || !old.nightEnd.equals(snap.nightEnd) || old.proximityWakeEnabled != snap.proximityWakeEnabled
-                    || old.proximitySensorPresent != snap.proximitySensorPresent;
+                    || old.proximitySensorPresent != snap.proximitySensorPresent
+                    || !old.hueMotionSensorId.equals(snap.hueMotionSensorId)
+                    || old.hueMotionSensors.size() != snap.hueMotionSensors.size();
         }
         if (settingsSubTab == 2) {
             return !Objects.equals(old.decision.currentTempC, snap.decision.currentTempC)
@@ -731,6 +736,20 @@ public final class PanelView extends View {
             fallbackLabel = String.format(Locale.US, "%.1f°", snap.fallbackTargetC);
             earlyLabel = snap.earlyStartEnabled
                     ? String.format(Locale.US, "ON · %.1f°/h learned", snap.learnedHeatRateCPerHr) : "OFF";
+        } else if (settingsSubTab == 1) {
+            String bound = snap.hueMotionSensorId;
+            if (bound == null || bound.isEmpty()) {
+                motionWakeLabel = "OFF · Tap to pick";
+            } else {
+                String found = "Bound";
+                for (HueBridgeClient.MotionSensorState ms : snap.hueMotionSensors) {
+                    if (ms.id.equals(bound)) {
+                        found = ms.name;
+                        break;
+                    }
+                }
+                motionWakeLabel = found;
+            }
         } else if (settingsSubTab == 2) {
             ThermostatEngine.Decision d = snap.decision;
             sensorTitle = "Active: " + humanSensorName(d.activeSensor);
@@ -1659,7 +1678,17 @@ public final class PanelView extends View {
                     COL_TEXT_SUB, false);
 
             boolean slDown = "sys_sleep".equals(downTarget);
-            if (snap.proximitySensorPresent) {
+            if (!snap.hueMotionSensors.isEmpty()) {
+                drawGlassToggle(c, setR2Left, "Hue Motion Wake",
+                        motionWakeLabel,
+                        !snap.hueMotionSensorId.isEmpty(), "sys_hue_motion_cycle".equals(downTarget));
+                drawPill(c, setR2Right, 26f, slDown ? COL_PILL_WHITE : COL_GLASS, COL_GLASS_RIM, 1f);
+                pText.setTextAlign(Paint.Align.CENTER);
+                pText.setFakeBoldText(true);
+                pText.setTextSize(25f);
+                color(pText, slDown ? COL_PILL_DARK_TEXT : COL_TEXT);
+                c.drawText("Sleep Screen Now", setR2Right.centerX(), setR2Right.centerY() + 8f, pText);
+            } else if (snap.proximitySensorPresent) {
                 drawGlassToggle(c, setR2Left, "Proximity Peek",
                         snap.proximityWakeEnabled ? "ON · Day Time+Temp" : "OFF",
                         snap.proximityWakeEnabled, "sys_prox_toggle".equals(downTarget));
@@ -2198,7 +2227,10 @@ public final class PanelView extends View {
                 if (setR0MidPlus.contains(x, y)) return "sys_ns_plus";
                 if (setR0RightMinus.contains(x, y)) return "sys_ne_minus";
                 if (setR0RightPlus.contains(x, y)) return "sys_ne_plus";
-                if (snap.proximitySensorPresent) {
+                if (!snap.hueMotionSensors.isEmpty()) {
+                    if (setR2Left.contains(x, y)) return "sys_hue_motion_cycle";
+                    if (setR2Right.contains(x, y)) return "sys_sleep";
+                } else if (snap.proximitySensorPresent) {
                     if (setR2Left.contains(x, y)) return "sys_prox_toggle";
                     if (setR2Right.contains(x, y)) return "sys_sleep";
                 } else {
@@ -2408,6 +2440,8 @@ public final class PanelView extends View {
             actions.onToggleOpenWindow();
         } else if ("sys_prox_toggle".equals(id)) {
             actions.onToggleProximityWake();
+        } else if ("sys_hue_motion_cycle".equals(id)) {
+            actions.onCycleHueMotionSensor();
         } else if ("sys_wifi".equals(id)) {
             actions.onOpenWifiSettings();
         } else if ("sys_adb".equals(id)) {

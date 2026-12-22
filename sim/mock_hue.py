@@ -108,6 +108,26 @@ class MockHueBridge:
             "scene-nightlight": HueScene("scene-nightlight", "Nightlight", "room-bedroom", True, 5.0, 500),
             "scene-bright": HueScene("scene-bright", "Bright", "room-living", True, 100.0, 250),
         }
+        self.devices: Dict[str, dict] = {
+            "dev-motion-hallway": {"id": "dev-motion-hallway", "type": "device", "metadata": {"name": "Hallway Motion"}},
+            "dev-motion-office": {"id": "dev-motion-office", "type": "device", "metadata": {"name": "Office Motion"}},
+        }
+        self.motion_sensors: Dict[str, dict] = {
+            "motion-hallway": {
+                "id": "motion-hallway",
+                "type": "motion",
+                "owner": {"rid": "dev-motion-hallway", "rtype": "device"},
+                "enabled": True,
+                "motion": {"motion": False, "motion_valid": True, "motion_report": {"motion": False}},
+            },
+            "motion-office": {
+                "id": "motion-office",
+                "type": "motion",
+                "owner": {"rid": "dev-motion-office", "rtype": "device"},
+                "enabled": True,
+                "motion": {"motion": False, "motion_valid": True, "motion_report": {"motion": False}},
+            },
+        }
         self.active_scene_id: Optional[str] = "scene-relax"
         self.event_log: List[dict] = []
 
@@ -223,6 +243,18 @@ class MockHueBridge:
         if changed:
             self._emit_event(changed)
         return {"errors": [], "data": [{"rid": scene.id, "rtype": "scene"}]}
+
+    def trigger_motion(self, motion_id: str, detected: bool = True) -> dict:
+        if motion_id not in self.motion_sensors:
+            raise KeyError(f"Unknown motion sensor {motion_id}")
+        sensor = self.motion_sensors[motion_id]
+        sensor["motion"] = {
+            "motion": bool(detected),
+            "motion_valid": True,
+            "motion_report": {"motion": bool(detected), "changed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+        }
+        self._emit_event([sensor])
+        return {"errors": [], "data": [{"rid": motion_id, "rtype": "motion"}]}
 
     def snapshot(self) -> dict:
         return {
