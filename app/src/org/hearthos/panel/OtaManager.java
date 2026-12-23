@@ -23,8 +23,8 @@ import java.security.MessageDigest;
  *   - Disables automatic redirects and explicitly validates every redirect hop against HTTPS/LAN policy.
  */
 public final class OtaManager {
-    public static final String CURRENT_VERSION = "0.10.0";
-    public static final int CURRENT_VERSION_CODE = 1000;
+    public static final String CURRENT_VERSION = "0.10.1";
+    public static final int CURRENT_VERSION_CODE = 1001;
     public static final String TARGET_HARDWARE = "SAWD-0A1XX10EU1";
     // Compile-time pinned Ed25519 release public key for DeviaVir/hearth-os
     public static final String PINNED_RELEASE_PUBKEY_HEX =

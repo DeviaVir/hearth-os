@@ -238,7 +238,7 @@ public final class PanelView extends View {
     // Owned strictly by Android UI thread
     private long lastSnapshotSeq = -1L;
     private ThermostatService.UiSnapshot snap = new ThermostatService.UiSnapshot(
-            0L, "Office", "heat", "schedule",
+            0L, "Room", "heat", "schedule",
             new ThermostatEngine.Decision(false, 21.0, null, "none", "initializing", false, false, false, false, false),
             Double.NaN, Double.NaN, Double.NaN, Float.NaN, Double.NaN,
             false, false, false, "127.0.0.1", "", "v" + OtaManager.CURRENT_VERSION + " · Tap to Check",
@@ -1643,7 +1643,7 @@ public final class PanelView extends View {
         drawSegmentedCapsule(c, settingsCapsule, settingsSubRects, settingsSubLabels, animSettingsSubX.x, subIds);
 
         if (settingsSubTab == 0) {
-            // Schedule: Office Heating Hours, Temperatures, Early Start & Open Window
+            // Schedule: Active Heating Hours, Comfort/Off-Hours Temperatures, Early Start & Open Window
             drawGlassToggle(c, setR0Left, "Days", snap.weekendWorkEnabled ? "Every Day" : "Mon–Fri",
                     true, "sys_days_toggle".equals(downTarget));
             drawGlassStepper(c, setR0Mid, "Start", snap.workStart,
@@ -1651,10 +1651,10 @@ public final class PanelView extends View {
             drawGlassStepper(c, setR0Right, "End", snap.workEnd,
                     true, "sys_we_minus".equals(downTarget), "sys_we_plus".equals(downTarget));
 
-            drawGlassStepper(c, setR1Left, "Office Work Temp",
+            drawGlassStepper(c, setR1Left, "Comfort Temp",
                     workLabel,
                     true, "sys_wt_minus".equals(downTarget), "sys_wt_plus".equals(downTarget));
-            drawGlassStepper(c, setR1Right, "Off-Hours Fallback",
+            drawGlassStepper(c, setR1Right, "Off-Hours Temp",
                     fallbackLabel,
                     true, "sys_ft_minus".equals(downTarget), "sys_ft_plus".equals(downTarget));
 
