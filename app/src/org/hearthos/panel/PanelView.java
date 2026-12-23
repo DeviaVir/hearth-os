@@ -557,7 +557,8 @@ public final class PanelView extends View {
                 || !d.activeSensor.equals(prev.activeSensor)
                 || !prev.state.equals(d.state) || prev.relayOn != d.relayOn
                 || prev.overtempLatched != d.overtempLatched || prev.openWindowPaused != d.openWindowPaused
-                || prev.earlyStartActive != d.earlyStartActive || old.actuatorFault != snap.actuatorFault
+                || prev.earlyStartActive != d.earlyStartActive || prev.syncRideAlong != d.syncRideAlong
+                || old.actuatorFault != snap.actuatorFault
                 || old.maintenanceSafeOff != snap.maintenanceSafeOff
                 || old.configCorrupt != snap.configCorrupt || !old.mode.equals(snap.mode)) changed = true;
         if (snap.nightSleep) {
@@ -1293,8 +1294,10 @@ public final class PanelView extends View {
             label = "COOLING TO ";
             col = COL_ICE;
         } else if (heating || d.earlyStartActive) {
-            label = "frost_protect".equals(d.state) ? "FROST · " : d.earlyStartActive
-                    ? (heating ? "PREHEATING TO " : "EARLY START · ") : "HEATING TO ";
+            label = "frost_protect".equals(d.state) ? "FROST · "
+                    : d.syncRideAlong ? "SYNC HEATING TO "
+                    : d.earlyStartActive ? (heating ? "PREHEATING TO " : "EARLY START · ")
+                    : "HEATING TO ";
             col = COL_HEAT_GOLD;
         } else label = "manual".equals(snap.preset) ? "MANUAL · " : "AT TARGET · ";
 

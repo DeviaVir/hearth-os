@@ -42,7 +42,7 @@ class HearthSimRuntime:
         self.ble_enabled = True
         self.night_mode_lux_threshold = 8.0
         self.ota_status = {
-            "version": "0.10.1",
+            "version": "0.11.0",
             "channel": "github-releases",
             "auto_check": True,
             "manifest_url": "https://github.com/DeviaVir/hearth-os/releases/latest/download/manifest.json",

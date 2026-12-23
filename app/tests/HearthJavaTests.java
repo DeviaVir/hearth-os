@@ -513,6 +513,8 @@ public final class HearthJavaTests {
         cfg.cameraAuthHeader = "Bearer SUPER_SECRET_CAM_TOKEN";
         cfg.haBaseUrl = "http://127.0.0.1:8123";
         cfg.haToken = "SUPER_SECRET_HA_TOKEN";
+        cfg.heatingSyncGroup = "Main Floor";
+        cfg.heatingSyncKey = "SUPER_SECRET_SYNC_KEY";
         cfg.cameraProfilesJson = "[{\"name\":\"Entrance\",\"entityId\":\"camera.entrance\",\"streamUrl\":\"http://127.0.0.1:8123/api/camera_proxy_stream/camera.entrance\",\"snapshotUrl\":\"http://127.0.0.1:8123/api/camera_proxy/camera.entrance\"}]";
         cfg.mediaTabMode = "camera";
         cfg.cameraName = "Front Door";
@@ -885,7 +887,133 @@ public final class HearthJavaTests {
             try { camSrv.close(); } catch (Exception ignored) {}
         }
 
+        // 12. Peer-to-Peer Hydronic Zone Sync (v0.11.0): UDP sync, HMAC verification, Ride-Along no-loop,
+        //     Bedroom opt-out, Away safety, aligned pre-heat, and 24-hour 3-room boiler-start reduction!
+        final CountDownLatch syncLatch = new CountDownLatch(1);
+        ZoneSyncClient peerOffice = new ZoneSyncClient("dev_office", 0, null);
+        ZoneSyncClient peerBijkeuken = new ZoneSyncClient("dev_bijkeuken", 0, new ZoneSyncClient.Listener() {
+            @Override public void onPeerDemandChanged(ZoneSyncClient.SyncSummary sum) {
+                if (sum.peerPrimaryDemand && sum.peers.size() == 1) syncLatch.countDown();
+            }
+        });
+        try {
+            peerOffice.configure("Main Floor", "shared_boiler_key");
+            peerBijkeuken.configure("Main Floor", "shared_boiler_key");
+            // Tampered / wrong-group / self packets must be rejected
+            check(!peerBijkeuken.ingestPacketJson("{\"v\":1,\"id\":\"dev_bijkeuken\",\"group\":\"Main Floor\",\"primary\":true}"),
+                    "Self packet must be ignored");
+            check(!peerBijkeuken.ingestPacketJson("{\"v\":1,\"id\":\"dev_office\",\"group\":\"Main Floor\",\"primary\":true,\"sig\":\"deadbeef\"}"),
+                    "Tampered HMAC sync packet must be rejected");
+            check(!peerBijkeuken.ingestPacketJson("{\"v\":1,\"id\":\"dev_bed\",\"group\":\"Bedroom\",\"primary\":true}"),
+                    "Different sync group packet must be ignored");
+            // Send authentic signed UDP packet over loopback between ephemeral sockets
+            peerOffice.publishLocalStateToTargets("Office", true, true, 20.4, 21.0,
+                    java.net.InetAddress.getByName("127.0.0.1"), peerBijkeuken.getBoundPort(), true);
+            check(syncLatch.await(4, TimeUnit.SECONDS), "Timed out receiving signed UDP ZoneSync peer demand");
+            check(peerBijkeuken.getSummary().peerPrimaryDemand, "Bijkeuken must see Office primary demand");
+        } finally {
+            peerOffice.shutdown();
+            peerBijkeuken.shutdown();
+        }
+
+        // Ride-Along state machine & no-feedback-loop invariants
+        HearthConfig cBijk = new HearthConfig();
+        cBijk.heatingSyncGroup = "Main Floor";
+        cBijk.mode = "heat";
+        cBijk.preset = "manual";
+        cBijk.targetC = 20.0;
+        cBijk.hysteresisC = 0.6; // deadband 19.7..20.3
+        ThermostatEngine teBijk = new ThermostatEngine(cBijk);
+        teBijk.confirmRelayState(false, 1000L);
+        teBijk.updateSensor(ThermostatEngine.SRC_BLE, 19.85, 1000L);
+        // Without peer demand, 19.85 is inside deadband -> stays idle
+        ThermostatEngine.Decision dIdle = teBijk.evaluate(1000L, Calendar.TUESDAY, 10 * 60);
+        check(!dIdle.relayOn && !dIdle.primaryDemand && !dIdle.syncRideAlong, "Inside deadband without peer must stay idle");
+        // With peer primary demand -> rides along as non-primary sync_heating!
+        teBijk.updatePeerPrimaryDemand(true, 1200L);
+        teBijk.updateSensor(ThermostatEngine.SRC_BLE, 19.85, 1200L);
+        ThermostatEngine.Decision dRide = teBijk.evaluate(1200L, Calendar.TUESDAY, 10 * 60);
+        check(dRide.relayOn && dRide.syncRideAlong && !dRide.primaryDemand && "sync_heating".equals(dRide.state),
+                "Ride-along must open relay with syncRideAlong=true and primaryDemand=false: " + dRide.state);
+        teBijk.confirmRelayState(true, 1200L);
+        // Once peer primary demand ends (and >5 min wax dwell passed), Bijkeuken closes cleanly instead of solo short-cycling
+        teBijk.updatePeerPrimaryDemand(false, 1600L);
+        teBijk.updateSensor(ThermostatEngine.SRC_BLE, 19.95, 1600L);
+        ThermostatEngine.Decision dStop = teBijk.evaluate(1600L, Calendar.TUESDAY, 10 * 60);
+        check(!dStop.relayOn && !dStop.syncRideAlong && !dStop.primaryDemand,
+                "Ride-along must stop cleanly after peer finishes and dwell elapsed");
+        // Bedroom (opt-out: heatingSyncGroup="") MUST ignore peer demand
+        HearthConfig cBed = new HearthConfig();
+        cBed.heatingSyncGroup = "";
+        cBed.mode = "heat";
+        cBed.preset = "manual";
+        cBed.targetC = 20.0;
+        cBed.hysteresisC = 0.6;
+        ThermostatEngine teBed = new ThermostatEngine(cBed);
+        teBed.confirmRelayState(false, 1000L);
+        teBed.updatePeerPrimaryDemand(true, 1200L);
+        teBed.updateSensor(ThermostatEngine.SRC_BLE, 19.85, 1200L);
+        check(!teBed.evaluate(1200L, Calendar.TUESDAY, 10 * 60).relayOn, "Opt-out Bedroom must ignore peer demand");
+        // Away mode MUST never ride along
+        cBijk.preset = "away";
+        cBijk.awayTargetC = 16.0;
+        teBijk.confirmRelayState(false, 1700L);
+        teBijk.updatePeerPrimaryDemand(true, 2000L);
+        teBijk.updateSensor(ThermostatEngine.SRC_BLE, 15.9, 2000L);
+        check(!teBijk.evaluate(2000L, Calendar.TUESDAY, 10 * 60).syncRideAlong, "Away preset must never ride along");
+
+        // 24-hour 3-room boiler-start reduction simulation (unsynced vs synced)
+        int unsyncedStarts = simulateThreeRoomBoilerStarts(false);
+        int syncedStarts = simulateThreeRoomBoilerStarts(true);
+        System.out.println("ZONE_SYNC_24H_BOILER_STARTS unsynced=" + unsyncedStarts + " synced=" + syncedStarts);
+        check(syncedStarts < unsyncedStarts,
+                "Zone sync must strictly reduce 24h boiler starts: synced=" + syncedStarts + " unsynced=" + unsyncedStarts);
+
         System.out.println("ALL_JAVA_TESTS_PASSED");
+    }
+
+    private static int simulateThreeRoomBoilerStarts(boolean enableSync) {
+        HearthConfig[] cfgs = new HearthConfig[3];
+        ThermostatEngine[] engines = new ThermostatEngine[3];
+        double[] temps = {20.2, 19.95, 20.1};
+        double[] targets = {20.5, 20.0, 20.5};
+        double[] lossPerStep = {0.011, 0.014, 0.009}; // staggered per-room heat loss per 2-min step
+        double[] gainPerStep = {0.045, 0.050, 0.042};
+        boolean[] relays = {false, false, false};
+        boolean[] primaries = {false, false, false};
+        for (int i = 0; i < 3; i++) {
+            cfgs[i] = new HearthConfig();
+            cfgs[i].mode = "heat";
+            cfgs[i].preset = "manual";
+            cfgs[i].targetC = targets[i];
+            cfgs[i].hysteresisC = 0.6;
+            cfgs[i].heatingSyncGroup = enableSync ? "Main Floor" : "";
+            engines[i] = new ThermostatEngine(cfgs[i]);
+            engines[i].confirmRelayState(false, 1000L);
+        }
+        int boilerStarts = 0;
+        boolean prevBoilerOn = false;
+        long t = 1000L;
+        for (int step = 0; step < 720; step++) { // 24 hours @ 2-min steps
+            t += 120L;
+            boolean anyPrimary = primaries[0] || primaries[1] || primaries[2];
+            boolean anyRelay = false;
+            for (int i = 0; i < 3; i++) {
+                temps[i] += relays[i] ? gainPerStep[i] : -lossPerStep[i];
+                engines[i].updateSensor(ThermostatEngine.SRC_BLE, temps[i], t);
+                boolean peerHasPrimary = false;
+                for (int j = 0; j < 3; j++) if (j != i && primaries[j]) peerHasPrimary = true;
+                engines[i].updatePeerPrimaryDemand(enableSync && peerHasPrimary, t);
+                ThermostatEngine.Decision d = engines[i].evaluate(t, Calendar.WEDNESDAY, (int) ((t / 60L) % 1440L));
+                relays[i] = d.relayOn;
+                primaries[i] = d.primaryDemand;
+                engines[i].confirmRelayState(d.relayOn, t);
+                if (d.relayOn) anyRelay = true;
+            }
+            if (anyRelay && !prevBoilerOn) boilerStarts++;
+            prevBoilerOn = anyRelay;
+        }
+        return boilerStarts;
     }
 
     private static int httpGetCode(String url, String auth) throws Exception {

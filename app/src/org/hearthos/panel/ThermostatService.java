@@ -289,6 +289,7 @@ public final class ThermostatService extends Service implements SensorEventListe
     private volatile HueBridgeClient hueClient;
     private volatile CastClient castClient;
     private volatile CameraStreamClient cameraClient;
+    private volatile ZoneSyncClient zoneSyncClient;
     private volatile MqttLocalClient mqttClient;
     private volatile UiListener uiListener;
 
@@ -533,6 +534,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                 reinitMqttClient();
                 reinitCastClient();
                 reinitCameraClient();
+                reinitZoneSyncClient();
             }
         });
 
@@ -711,7 +713,27 @@ public final class ThermostatService extends Service implements SensorEventListe
         double cpu = hal.readCpuTempC();
         lastCpuC = Double.isNaN(cpu) ? Double.NaN : cpu;
 
+        ZoneSyncClient zsc = zoneSyncClient;
+        if (zsc != null) {
+            thermostat.updatePeerPrimaryDemand(zsc.getSummary().peerPrimaryDemand, nowMono);
+        } else {
+            thermostat.updatePeerPrimaryDemand(false, nowMono);
+        }
+
         final ThermostatEngine.Decision dec = thermostat.evaluateAt(nowMono);
+        if (zsc != null && cfg.heatingSyncGroup != null && !cfg.heatingSyncGroup.isEmpty()) {
+            final ZoneSyncClient syncTarget = zsc;
+            final String syncRoom = cfg.roomName;
+            final boolean syncPrimary = dec.primaryDemand && !stopped && !maintenanceSafeOff;
+            final boolean syncRelay = dec.relayOn && !stopped && !maintenanceSafeOff;
+            final Double syncTemp = dec.currentTempC;
+            final double syncTgt = dec.activeTargetC;
+            safeNetExecute(new Runnable() {
+                @Override public void run() {
+                    syncTarget.publishLocalStateIfDue(syncRoom, syncPrimary, syncRelay, syncTemp, syncTgt);
+                }
+            });
+        }
         if (dec.currentTempC == null) {
             lastHumidity = Double.NaN;
         } else if (ThermostatEngine.SRC_BLE.equals(dec.activeSensor)) {
@@ -1599,6 +1621,26 @@ public final class ThermostatService extends Service implements SensorEventListe
 
     private boolean isCameraRingActive() {
         return cameraRingUntilMonoMs > 0L && SystemClock.elapsedRealtime() < cameraRingUntilMonoMs;
+    }
+
+    private void reinitZoneSyncClient() {
+        ZoneSyncClient zsc = zoneSyncClient;
+        if (zsc == null) {
+            zsc = new ZoneSyncClient(cfg.deviceId, new ZoneSyncClient.Listener() {
+                @Override
+                public void onPeerDemandChanged(final ZoneSyncClient.SyncSummary summary) {
+                    if (stopped) return;
+                    safeControlExecute(new Runnable() {
+                        @Override public void run() {
+                            thermostat.updatePeerPrimaryDemand(summary.peerPrimaryDemand, monotonicSec());
+                            runControlTickGuarded();
+                        }
+                    });
+                }
+            });
+            zoneSyncClient = zsc;
+        }
+        zsc.configure(cfg.heatingSyncGroup, cfg.heatingSyncKey);
     }
 
     private void reinitCameraClient() {
@@ -2605,6 +2647,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                     j.put("ota_check_hour", cfg.otaCheckHour);
                     j.put("media_tab_mode", cfg.mediaTabMode);
                     j.put("camera", buildCameraStatusJson());
+                    j.put("heating_sync", buildHeatingSyncJson(d));
                     j.put("hue_motion_sensor_id", cfg.hueMotionSensorId);
                     j.put("presence_peek_sec", cfg.presencePeekSec);
                     j.put("presence_wake_count", presenceWakeCount.get());
@@ -2775,6 +2818,28 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (patch.has("openWindowDropC")) {
                                 double dc = patch.optDouble("openWindowDropC", cfg.openWindowDropC);
                                 if (HearthConfig.isFiniteInRange(dc, 0.5, 4.0)) cfg.openWindowDropC = dc;
+                            }
+                            boolean syncChanged = false;
+                            if (patch.has("heatingSyncGroup")) {
+                                String sg = ZoneSyncClient.normalizeGroup(patch.optString("heatingSyncGroup", ""));
+                                if (!sg.equals(cfg.heatingSyncGroup)) {
+                                    cfg.heatingSyncGroup = sg;
+                                    syncChanged = true;
+                                }
+                            }
+                            if (patch.optBoolean("clearHeatingSyncKey", false)) {
+                                cfg.heatingSyncKey = "";
+                                syncChanged = true;
+                            } else if (patch.has("heatingSyncKey")) {
+                                String sk = patch.optString("heatingSyncKey", "").trim();
+                                if (sk.length() <= 128 && !sk.equals(cfg.heatingSyncKey)) {
+                                    cfg.heatingSyncKey = sk;
+                                    syncChanged = true;
+                                }
+                            }
+                            if (patch.has("heatingSyncPreHeatMin")) {
+                                int pm = Math.max(0, Math.min(60, patch.optInt("heatingSyncPreHeatMin", cfg.heatingSyncPreHeatMin)));
+                                cfg.heatingSyncPreHeatMin = pm;
                             }
                             if (patch.has("ecoTargetC")) {
                                 double et = patch.optDouble("ecoTargetC", cfg.ecoTargetC);
@@ -3013,6 +3078,7 @@ public final class ThermostatService extends Service implements SensorEventListe
                             if (mqttChanged) reinitMqttClient();
                             if (castChanged) reinitCastClient();
                             if (cameraChanged) reinitCameraClient();
+                            if (syncChanged) reinitZoneSyncClient();
                             publishUiSnapshot();
                             return saved;
                         }
@@ -3568,6 +3634,39 @@ public final class ThermostatService extends Service implements SensorEventListe
         return buildAdbWifiStatusJson(true);
     }
 
+    private JSONObject buildHeatingSyncJson(ThermostatEngine.Decision d) {
+        JSONObject j = new JSONObject();
+        try {
+            String grp = cfg != null && cfg.heatingSyncGroup != null ? cfg.heatingSyncGroup : "";
+            j.put("group", grp);
+            j.put("enabled", !grp.isEmpty());
+            j.put("key_set", cfg != null && cfg.heatingSyncKey != null && !cfg.heatingSyncKey.isEmpty());
+            j.put("pre_heat_min", cfg != null ? cfg.heatingSyncPreHeatMin : 30);
+            j.put("primary_demand", d != null && d.primaryDemand);
+            j.put("ride_along", d != null && d.syncRideAlong);
+            ZoneSyncClient zsc = zoneSyncClient;
+            ZoneSyncClient.SyncSummary sum = zsc != null ? zsc.getSummary()
+                    : new ZoneSyncClient.SyncSummary(false, Collections.<ZoneSyncClient.PeerState>emptyList());
+            j.put("peer_primary_demand", sum.peerPrimaryDemand);
+            JSONArray peerArr = new JSONArray();
+            long nowMs = System.nanoTime() / 1_000_000L;
+            for (ZoneSyncClient.PeerState p : sum.peers) {
+                JSONObject po = new JSONObject();
+                po.put("id", p.deviceId);
+                po.put("room", p.roomName);
+                po.put("primary_demand", p.primaryDemand);
+                po.put("relay_on", p.relayOn);
+                po.put("temp_c", Double.isNaN(p.tempC) ? JSONObject.NULL : p.tempC);
+                po.put("target_c", Double.isNaN(p.targetC) ? JSONObject.NULL : p.targetC);
+                po.put("age_sec", Math.max(0L, (nowMs - p.lastSeenMonoMs) / 1000L));
+                peerArr.put(po);
+            }
+            j.put("peers", peerArr);
+        } catch (Exception ignored) {
+        }
+        return j;
+    }
+
     private JSONArray buildHueMotionSensorsJson() {
         JSONArray arr = new JSONArray();
         String bound = cfg != null && cfg.hueMotionSensorId != null ? cfg.hueMotionSensorId : "";
@@ -3751,6 +3850,8 @@ public final class ThermostatService extends Service implements SensorEventListe
         CameraStreamClient cam = cameraClient;
         if (cam != null) cam.shutdown();
         latestCameraBitmap.set(null);
+        ZoneSyncClient zsc = zoneSyncClient;
+        if (zsc != null) zsc.shutdown();
         MqttLocalClient mc = mqttClient;
         if (mc != null) mc.close();
 

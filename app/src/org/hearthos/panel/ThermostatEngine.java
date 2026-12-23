@@ -71,11 +71,23 @@ public final class ThermostatEngine {
         public final boolean earlyStartActive;
         public final boolean overtempLatched;
         public final boolean sensorDisagreement;
+        public final boolean primaryDemand;
+        public final boolean syncRideAlong;
 
         public Decision(
                 boolean relayOn, double activeTargetC, Double currentTempC, String activeSensor,
                 String state, boolean failsafeActive, boolean openWindowPaused, boolean earlyStartActive,
                 boolean overtempLatched, boolean sensorDisagreement) {
+            this(relayOn, activeTargetC, currentTempC, activeSensor, state, failsafeActive,
+                    openWindowPaused, earlyStartActive, overtempLatched, sensorDisagreement,
+                    relayOn && !"cooling".equals(state), false);
+        }
+
+        public Decision(
+                boolean relayOn, double activeTargetC, Double currentTempC, String activeSensor,
+                String state, boolean failsafeActive, boolean openWindowPaused, boolean earlyStartActive,
+                boolean overtempLatched, boolean sensorDisagreement,
+                boolean primaryDemand, boolean syncRideAlong) {
             this.relayOn = relayOn;
             this.activeTargetC = activeTargetC;
             this.currentTempC = currentTempC;
@@ -86,6 +98,8 @@ public final class ThermostatEngine {
             this.earlyStartActive = earlyStartActive;
             this.overtempLatched = overtempLatched;
             this.sensorDisagreement = sensorDisagreement;
+            this.primaryDemand = primaryDemand;
+            this.syncRideAlong = syncRideAlong;
         }
 
         public String toHaHvacAction(boolean actuatorFault) {
@@ -129,6 +143,12 @@ public final class ThermostatEngine {
     private boolean overtempLatched;
     private boolean frostLatched = false;
     private boolean earlyStartLatched = false;
+    private boolean peerPrimaryDemandActive = false;
+    private long peerPrimaryDemandMonoSec = -999999L;
+    private boolean ridingAlong = false;
+    private long rideAlongStartMonoSec = 0L;
+    private static final long PEER_DEMAND_TTL_SEC = 65L;
+    private static final long RIDE_ALONG_MIN_DWELL_SEC = 300L; // 5-min wax actuator protection
     private int overtempPersistGen = 0;
     private int overtempAckedGen = 0;
     private volatile Decision lastDecision;
@@ -157,6 +177,11 @@ public final class ThermostatEngine {
 
     public synchronized boolean updateSensor(String source, double tempC, long obsMonoSec) {
         return updateSensor(source, tempC, obsMonoSec, obsMonoSec, source);
+    }
+
+    public synchronized void updatePeerPrimaryDemand(boolean active, long nowMonoSec) {
+        this.peerPrimaryDemandActive = active;
+        this.peerPrimaryDemandMonoSec = nowMonoSec;
     }
 
     public synchronized boolean updateSensor(String source, double tempC, long obsMonoSec, long nowMonoSec) {
@@ -469,8 +494,9 @@ public final class ThermostatEngine {
 
         if (overtempLatched && !"cool".equals(cfg.mode)) {
             frostLatched = false;
+            ridingAlong = false;
             lastDecision = new Decision(false, cfg.targetC, cur, src, "overtemp_cutoff",
-                    false, false, false, true, disagreement);
+                    false, false, false, true, disagreement, false, false);
             return lastDecision;
         }
 
@@ -487,8 +513,9 @@ public final class ThermostatEngine {
         }
         if (nowMonoSec < maxRuntimeCooldownUntilMonoSec && !"cool".equals(cfg.mode)) {
             frostLatched = false;
+            ridingAlong = false;
             lastDecision = new Decision(false, cfg.targetC, cur, src, "max_runtime_pause",
-                    false, false, false, overtempLatched, disagreement);
+                    false, false, false, overtempLatched, disagreement, false, false);
             return lastDecision;
         }
 
@@ -512,8 +539,9 @@ public final class ThermostatEngine {
 
         // 4. Explicit OFF mode (and unknown mode fallback)
         if (!"heat".equals(cfg.mode) && !("cool".equals(cfg.mode) && cfg.coolingInstalled)) {
+            ridingAlong = false;
             lastDecision = new Decision(false, cfg.targetC, cur, src, "off",
-                    false, false, false, overtempLatched, disagreement);
+                    false, false, false, overtempLatched, disagreement, false, false);
             return lastDecision;
         }
 
@@ -533,13 +561,19 @@ public final class ThermostatEngine {
             long onWindow = Math.max(120L, (long) (periodSec * cfg.failsafeDutyCycle));
             boolean desired = (Math.floorMod(nowMonoSec, periodSec) < onWindow);
             boolean out = applyMinCycle(desired, nowMonoSec, false);
+            ridingAlong = false;
             lastDecision = new Decision(out, cfg.targetC, null, "none", "failsafe",
-                    true, false, false, overtempLatched, false);
+                    true, false, false, overtempLatched, false, false, false);
             return lastDecision;
         }
 
         // 6. Resolve active target & adaptive early-start using real day-of-week + learned room heat rate
+        boolean syncGroupEnabled = cfg.heatingSyncGroup != null && !cfg.heatingSyncGroup.trim().isEmpty();
+        boolean peerPrimary = syncGroupEnabled && peerPrimaryDemandActive
+                && (nowMonoSec - peerPrimaryDemandMonoSec) >= 0L
+                && (nowMonoSec - peerPrimaryDemandMonoSec) <= PEER_DEMAND_TTL_SEC;
         double activeTarget = cfg.targetC;
+        double syncPreHeatTarget = Double.NaN;
         boolean earlyStart = false;
         if ("boost".equals(cfg.preset)) {
             if (nowMonoSec >= boostUntilMonoSec) {
@@ -566,6 +600,11 @@ public final class ThermostatEngine {
                     earlyStartLatched = true;
                     activeTarget = nextTarget;
                     earlyStart = true;
+                } else if (peerPrimary && cfg.heatingSyncPreHeatMin > 0
+                        && minsToNext <= Math.min(maxLead, leadMin + cfg.heatingSyncPreHeatMin)
+                        && cur <= nextTarget - 0.1) {
+                    // Join peer's morning pre-heat as non-primary Ride-Along!
+                    syncPreHeatTarget = nextTarget;
                 }
             } else {
                 earlyStartLatched = false;
@@ -646,29 +685,74 @@ public final class ThermostatEngine {
                 windowPauseUntilMonoSec = Math.max(windowPauseUntilMonoSec, nowMonoSec + 900L);
             }
             if (nowMonoSec < windowPauseUntilMonoSec) {
+                ridingAlong = false;
                 boolean out = applyMinCycle(false, nowMonoSec, false);
                 String st = out ? "window_pause_pending" : "open_window_pause";
                 lastDecision = new Decision(out, activeTarget, cur, src, st,
-                        false, true, earlyStart, overtempLatched, disagreement);
+                        false, true, earlyStart, overtempLatched, disagreement, false, false);
                 return lastDecision;
             }
         }
 
-        // 8. Hysteresis control
+        // 8. Hysteresis control + Peer-to-Peer Hydronic Zone Sync (non-primary Ride-Along)
         double half = cfg.hysteresisC / 2.0;
-        boolean desired = confirmedRelayOn;
+        boolean primaryDesired = false;
+        boolean syncRideDesired = false;
+        double effectiveDisplayTarget = activeTarget;
+
         if ("heat".equals(cfg.mode)) {
-            if (cur <= activeTarget - half) desired = true;
-            else if (cur >= activeTarget + half) desired = false;
+            if (cur <= activeTarget - half) {
+                primaryDesired = true;
+            } else if (cur >= activeTarget + half) {
+                primaryDesired = false;
+            } else {
+                // Inside deadband: retain primary demand ONLY if already heating on genuine primary demand
+                primaryDesired = confirmedRelayOn && !ridingAlong;
+            }
+
+            if (primaryDesired) {
+                ridingAlong = false;
+            } else if (peerPrimary && !"away".equals(cfg.preset)) {
+                double rideTarget = Double.isNaN(syncPreHeatTarget) ? activeTarget : syncPreHeatTarget;
+                boolean belowRideTarget = ridingAlong ? (cur < rideTarget + 0.05) : (cur <= rideTarget - 0.05);
+                if (belowRideTarget) {
+                    syncRideDesired = true;
+                    effectiveDisplayTarget = rideTarget;
+                    if (!ridingAlong) {
+                        ridingAlong = true;
+                        rideAlongStartMonoSec = nowMonoSec;
+                    }
+                } else {
+                    ridingAlong = false;
+                }
+            } else if (ridingAlong) {
+                // Peer primary demand ended: respect minimum wax-actuator dwell before closing, unless at target
+                boolean atOwnTarget = cur >= activeTarget + 0.05;
+                if (!atOwnTarget && confirmedRelayOn && (nowMonoSec - rideAlongStartMonoSec) < RIDE_ALONG_MIN_DWELL_SEC) {
+                    syncRideDesired = true;
+                } else {
+                    ridingAlong = false;
+                }
+            }
         } else if ("cool".equals(cfg.mode) && cfg.coolingInstalled) {
-            if (cur >= activeTarget + half) desired = true;
-            else if (cur <= activeTarget - half) desired = false;
+            ridingAlong = false;
+            if (cur >= activeTarget + half) primaryDesired = true;
+            else if (cur <= activeTarget - half) primaryDesired = false;
+            else primaryDesired = confirmedRelayOn;
+        } else {
+            ridingAlong = false;
         }
 
+        boolean desired = primaryDesired || syncRideDesired;
         boolean out = applyMinCycle(desired, nowMonoSec, false);
-        String state = out ? ("heat".equals(cfg.mode) ? "heating" : "cooling") : "idle";
-        lastDecision = new Decision(out, activeTarget, cur, src, state,
-                false, false, earlyStart, overtempLatched, disagreement);
+        boolean outPrimary = out && primaryDesired && "heat".equals(cfg.mode);
+        boolean outSyncRide = out && !primaryDesired && syncRideDesired;
+        if (!out) ridingAlong = false;
+        String state = outSyncRide ? "sync_heating"
+                : (out ? ("heat".equals(cfg.mode) ? "heating" : "cooling") : "idle");
+        lastDecision = new Decision(out, effectiveDisplayTarget, cur, src, state,
+                false, false, earlyStart || (outSyncRide && !Double.isNaN(syncPreHeatTarget)),
+                overtempLatched, disagreement, outPrimary, outSyncRide);
         return lastDecision;
     }
 

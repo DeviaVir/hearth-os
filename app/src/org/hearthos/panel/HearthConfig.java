@@ -60,6 +60,9 @@ public final class HearthConfig {
     public volatile double failsafeDutyCycle = 0.25;
     public volatile boolean earlyStartEnabled = true;
     public volatile boolean openWindowEnabled = true;
+    public volatile String heatingSyncGroup = "";        // Opt-in LAN hydronic boiler batching group (e.g. "Main Floor"; "" = independent)
+    public volatile String heatingSyncKey = "";          // Optional shared HMAC-SHA256 key for LAN peer sync (write-only, redacted)
+    public volatile int heatingSyncPreHeatMin = 30;      // Join peer's morning pre-heat up to N min before own schedule (0..60)
 
     public volatile String bleSensorMac = "";
 
@@ -422,6 +425,9 @@ public final class HearthConfig {
                 cfg.failsafeDutyCycle = clampFinite(j.optDouble("failsafeDutyCycle", 0.25), 0.0, 0.5, 0.25);
                 cfg.earlyStartEnabled = j.optBoolean("earlyStartEnabled", true);
                 cfg.openWindowEnabled = j.optBoolean("openWindowEnabled", true);
+                cfg.heatingSyncGroup = ZoneSyncClient.normalizeGroup(j.optString("heatingSyncGroup", ""));
+                cfg.heatingSyncKey = j.optString("heatingSyncKey", "").trim();
+                cfg.heatingSyncPreHeatMin = Math.max(0, Math.min(60, j.optInt("heatingSyncPreHeatMin", 30)));
                 cfg.bleSensorMac = j.optString("bleSensorMac", "");
                 cfg.activeBrightness = Math.max(10, Math.min(255, j.optInt("activeBrightness", 150)));
                 cfg.dimBrightness = Math.max(1, Math.min(80, j.optInt("dimBrightness", 18)));
@@ -514,6 +520,7 @@ public final class HearthConfig {
             j.put("mqttPassword", mqttPassword);
             j.put("musicWebhookUrl", musicWebhookUrl);
             j.put("musicWebhookToken", musicWebhookToken);
+            j.put("heatingSyncKey", heatingSyncKey);
             j.put("cameraStreamUrl", cameraStreamUrl);
             j.put("cameraSnapshotUrl", cameraSnapshotUrl);
             j.put("cameraAuthHeader", cameraAuthHeader);
@@ -567,6 +574,9 @@ public final class HearthConfig {
             j.put("failsafeDutyCycle", failsafeDutyCycle);
             j.put("earlyStartEnabled", earlyStartEnabled);
             j.put("openWindowEnabled", openWindowEnabled);
+            j.put("heatingSyncGroup", heatingSyncGroup);
+            j.put("heatingSyncKeySet", heatingSyncKey != null && !heatingSyncKey.isEmpty());
+            j.put("heatingSyncPreHeatMin", heatingSyncPreHeatMin);
             j.put("bleSensorMac", bleSensorMac);
             j.put("activeBrightness", activeBrightness);
             j.put("dimBrightness", dimBrightness);
