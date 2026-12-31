@@ -132,6 +132,7 @@ hearth-os/
 ```
 
 ## Documentation
+- [docs/NEW_DEVICE_RUNBOOK.md](docs/NEW_DEVICE_RUNBOOK.md) — Complete end-to-end onboarding runbook for adding a new Shelly Wall Display Gen 1 (X1) (stock `1.2.5 → 2.8.6` LAN push, backup, HearthOS install, audited 802.11k kernel patch, BLU H&T, Hue Motion, Camera/Cast, and Boiler Zone Sync)
 - [docs/PHASE1_FLASH_AND_ROLLBACK_PLAN.md](docs/PHASE1_FLASH_AND_ROLLBACK_PLAN.md) — `wd-boot.img` forensics, 256-byte tail analysis, Unicorn proof, and safe flash/rollback plan
 - [docs/ANDROID_UPGRADE_ANALYSIS.md](docs/ANDROID_UPGRADE_ANALYSIS.md) — Why hardened Android 7.0 + patched `3.18.35+` kernel + native ~289 KB Canvas UI is optimal on MT6580
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — End-to-end architecture across Phases 0–4
