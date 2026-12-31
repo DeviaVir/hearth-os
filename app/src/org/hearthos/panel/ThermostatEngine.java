@@ -24,7 +24,9 @@ import java.util.Set;
  *   - Real 15-minute (900s) max-runtime cooldown deadline (H6/M3) starting at confirmed OFF.
  *   - Initial confirmed relay state initializes lastSwitchMonoSec conservatively (H7).
  *   - Freshness-gated sensor insertion (H8): rejects already-expired observations BEFORE setting hasEverReceivedSensor!
- *   - Sensor disagreement (>6C spread) falls back to internal_sht3x when fresh (Mythos M5).
+ *   - Asymmetric sensor disagreement with hysteresis: allows up to 12.0 C when internal_sht3x > external
+ *     (Shelly X1 chassis/PSU self-heating in enclosed wall boxes), keeps strict 6.0 C when external > SHT3x
+ *     or external sensors disagree, with 1.5 C clear hysteresis to prevent boundary flapping (Mythos M5).
  *   - Target adjustments always switch to manual and cancel boost/eco/away/schedule (M1).
  */
 public final class ThermostatEngine {
@@ -35,7 +37,9 @@ public final class ThermostatEngine {
 
     private static final double OVERTEMP_RESET_MARGIN_C = 2.0;
     private static final double FROST_RESET_HYSTERESIS_C = 0.5;
-    private static final double SENSOR_DISAGREEMENT_C = 6.0;
+    private static final double SENSOR_DISAGREEMENT_SELFHEAT_C = 12.0;
+    private static final double SENSOR_DISAGREEMENT_STRICT_C = 6.0;
+    private static final double SENSOR_DISAGREEMENT_HYSTERESIS_C = 1.5;
     private static final long STARTUP_GRACE_SEC = 60L;
     private static final long MAX_RUNTIME_COOLDOWN_SEC = 900L; // 15-minute cooldown
     private static final int MAX_HISTORY_SAMPLES = 256;
@@ -143,6 +147,7 @@ public final class ThermostatEngine {
     private boolean overtempLatched;
     private boolean frostLatched = false;
     private boolean earlyStartLatched = false;
+    private boolean sensorDisagreementLatched = false;
     private boolean peerPrimaryDemandActive = false;
     private long peerPrimaryDemandMonoSec = -999999L;
     private boolean ridingAlong = false;
@@ -445,7 +450,7 @@ public final class ThermostatEngine {
             }
         }
         int freshCount = freshTempsBySrc.size();
-        boolean disagreement = freshCount >= 2 && (maxFreshTemp - minFreshTemp) > SENSOR_DISAGREEMENT_C;
+        boolean disagreement = evaluateSensorDisagreement(freshTempsBySrc);
 
         String src = (disagreement && freshTempsBySrc.containsKey(SRC_SHT3X))
                 ? SRC_SHT3X : pickSensor(nowMonoSec);
@@ -771,6 +776,42 @@ public final class ThermostatEngine {
         int timeout = SRC_BLE.equals(src) ? cfg.bleSensorTimeoutSec : cfg.sensorTimeoutSec;
         long age = nowMonoSec - s.monoSec;
         return (age >= 0L && age <= timeout) ? s : null;
+    }
+
+    private boolean evaluateSensorDisagreement(Map<String, Double> freshTempsBySrc) {
+        if (freshTempsBySrc.size() < 2) {
+            sensorDisagreementLatched = false;
+            return false;
+        }
+        Double sht = freshTempsBySrc.get(SRC_SHT3X);
+        double extMin = Double.POSITIVE_INFINITY;
+        double extMax = Double.NEGATIVE_INFINITY;
+        int extCount = 0;
+        for (String s : new String[]{SRC_BLE, SRC_MQTT, SRC_HTTP}) {
+            Double v = freshTempsBySrc.get(s);
+            if (v != null) {
+                extCount++;
+                if (v < extMin) extMin = v;
+                if (v > extMax) extMax = v;
+            }
+        }
+        double selfHeatLimit = sensorDisagreementLatched
+                ? (SENSOR_DISAGREEMENT_SELFHEAT_C - SENSOR_DISAGREEMENT_HYSTERESIS_C)
+                : SENSOR_DISAGREEMENT_SELFHEAT_C;
+        double strictLimit = sensorDisagreementLatched
+                ? (SENSOR_DISAGREEMENT_STRICT_C - SENSOR_DISAGREEMENT_HYSTERESIS_C)
+                : SENSOR_DISAGREEMENT_STRICT_C;
+
+        boolean bad = false;
+        if (extCount >= 2 && (extMax - extMin) > strictLimit) {
+            bad = true;
+        }
+        if (sht != null && extCount >= 1) {
+            if ((extMax - sht) > strictLimit) bad = true;
+            if ((sht - extMin) > selfHeatLimit) bad = true;
+        }
+        sensorDisagreementLatched = bad;
+        return bad;
     }
 
     private String pickSensor(long nowMonoSec) {

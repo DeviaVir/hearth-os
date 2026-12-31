@@ -969,6 +969,51 @@ public final class HearthJavaTests {
         check(syncedStarts < unsyncedStarts,
                 "Zone sync must strictly reduce 24h boiler starts: synced=" + syncedStarts + " unsynced=" + unsyncedStarts);
 
+        // 15. v0.11.1 Asymmetric sensor_disagreement + 1.5C hysteresis (Shelly X1 wall-box self-heating fix)
+        HearthConfig cDis = new HearthConfig();
+        cDis.mode = "heat";
+        cDis.preset = "manual";
+        cDis.targetC = 21.0;
+        cDis.hysteresisC = 0.3;
+        ThermostatEngine teDis = new ThermostatEngine(cDis);
+        teDis.confirmRelayState(false, 1000L);
+        // Hallway real-world case: BLE=20.6C, SHT3x=26.63C (+6.03C wall-box self-heat) MUST stay on ble_blu_ht!
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 20.6, 1200L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 26.63, 1200L);
+        ThermostatEngine.Decision dHall1 = teDis.evaluate(1200L, Calendar.WEDNESDAY, 10 * 60);
+        check(!dHall1.sensorDisagreement && ThermostatEngine.SRC_BLE.equals(dHall1.activeSensor) && dHall1.relayOn,
+                "v0.11.1: +6.03C SHT3x self-heating must NOT trigger disagreement or block heating");
+        // Cooler hallway night: BLE=17.5C, SHT3x=26.6C (+9.1C self-heat) still <= 12.0C -> stays on BLE!
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 17.5, 1260L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 26.6, 1260L);
+        ThermostatEngine.Decision dHall2 = teDis.evaluate(1260L, Calendar.WEDNESDAY, 10 * 60);
+        check(!dHall2.sensorDisagreement && ThermostatEngine.SRC_BLE.equals(dHall2.activeSensor),
+                "v0.11.1: +9.1C SHT3x self-heating must stay on ble_blu_ht");
+        // Freezer/outdoors BLE sensor: BLE=4.0C, SHT3x=25.0C (+21.0C > 12.0C) -> MUST trigger disagreement & block fake frost!
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 4.0, 1320L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 25.0, 1320L);
+        ThermostatEngine.Decision dFreezer = teDis.evaluate(1320L, Calendar.WEDNESDAY, 10 * 60);
+        check(dFreezer.sensorDisagreement && ThermostatEngine.SRC_SHT3X.equals(dFreezer.activeSensor) && !dFreezer.relayOn,
+                "v0.11.1: implausibly cold BLE (21C below SHT3x) must fall back to internal_sht3x and block frost/heat");
+        // Hysteresis check: gap narrows to 11.2C (> 10.5C clear limit) -> MUST stay latched (zero flapping!)
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 13.8, 1380L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 25.0, 1380L);
+        ThermostatEngine.Decision dHystHold = teDis.evaluate(1380L, Calendar.WEDNESDAY, 10 * 60);
+        check(dHystHold.sensorDisagreement && ThermostatEngine.SRC_SHT3X.equals(dHystHold.activeSensor),
+                "v0.11.1: disagreement must hold within 1.5C hysteresis band (11.2C > 10.5C)");
+        // Gap narrows to 10.0C (<= 10.5C clear limit) -> clears back to BLE!
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 15.0, 1440L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 25.0, 1440L);
+        ThermostatEngine.Decision dHystClear = teDis.evaluate(1440L, Calendar.WEDNESDAY, 10 * 60);
+        check(!dHystClear.sensorDisagreement && ThermostatEngine.SRC_BLE.equals(dHystClear.activeSensor),
+                "v0.11.1: disagreement must clear once spread <= 10.5C");
+        // Reverse direction: BLE hotter than SHT3x by +6.5C (> 6.0C strict limit) -> MUST trigger disagreement!
+        teDis.updateSensor(ThermostatEngine.SRC_BLE, 29.5, 1500L);
+        teDis.updateSensor(ThermostatEngine.SRC_SHT3X, 23.0, 1500L);
+        ThermostatEngine.Decision dHotBle = teDis.evaluate(1500L, Calendar.WEDNESDAY, 10 * 60);
+        check(dHotBle.sensorDisagreement && ThermostatEngine.SRC_SHT3X.equals(dHotBle.activeSensor),
+                "v0.11.1: external sensor >6C warmer than SHT3x must still trigger strict disagreement");
+
         System.out.println("ALL_JAVA_TESTS_PASSED");
     }
 
